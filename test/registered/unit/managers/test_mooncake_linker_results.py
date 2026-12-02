@@ -47,6 +47,56 @@ def _scheduler_method(name, namespace):
 
 
 class TestMooncakeLinkerResults(CustomTestCase):
+    def test_load_worker_waits_for_warmup_and_retires_failures(self):
+        """No task is consumed until thread-local H2D warmup has retired."""
+        for outcome in (0, -1, RuntimeError("warmup failed")):
+            with self.subTest(outcome=outcome):
+                entered, release, ready, consumed = (
+                    threading.Event() for _ in range(4)
+                )
+
+                class ObservedQueue(queue.Queue):
+                    def get(self, *args, **kwargs):
+                        consumed.set()
+                        return super().get(*args, **kwargs)
+
+                devices, threads = [], []
+
+                def warmup(device):
+                    devices.append(device)
+                    threads.append(threading.get_ident())
+                    entered.set()
+                    if not release.wait(timeout=5):
+                        raise TimeoutError("test did not release warmup")
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+                linker.storage = SimpleNamespace(
+                    store=SimpleNamespace(warmup_dfs_h2d=warmup)
+                )
+                linker.load_queue = ObservedQueue()
+                linker.load_queue.put(None)
+                worker = threading.Thread(
+                    target=linker.load_thread_func, args=(3, ready), daemon=True
+                )
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=2))
+                    self.assertFalse(ready.is_set())
+                    self.assertFalse(consumed.is_set())
+                    release.set()
+                    self.assertTrue(ready.wait(timeout=2))
+                finally:
+                    release.set()
+                    worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(consumed.is_set())
+                self.assertEqual(linker.load_queue.unfinished_tasks, 0)
+                self.assertEqual(devices, [3])
+                self.assertNotEqual(threads, [threading.get_ident()])
+
     def test_current_verdict_does_not_wait_for_the_next_native_load(self):
         self._assert_current_verdict_scope(broadcast=False)
 
