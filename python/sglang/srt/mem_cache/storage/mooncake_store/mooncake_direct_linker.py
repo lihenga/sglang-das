@@ -487,12 +487,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        warmup_device = None
+        if torch.version.hip is not None and callable(
+            getattr(self.storage.store, "warmup_dfs_h2d", None)
+        ):
+            warmup_device = device_module.current_device()
+        load_thread_ready = threading.Event() if warmup_device is not None else None
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
+            args=(warmup_device, load_thread_ready),
             daemon=True,
             name=f"mooncake-load-tp{tp_rank}",
         )
         self.load_thread.start()
+        if load_thread_ready is not None:
+            load_thread_ready.wait()
         self.host_prefetch_threads: list[threading.Thread] = []
         self._init_session_runtime()
         if self.host_prefetch_enabled:
@@ -1916,7 +1925,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.stats["load"] += len(pending)
         return counter_index
 
-    def load_thread_func(self) -> None:
+    def load_thread_func(
+        self,
+        warmup_device: int | None = None,
+        startup_ready: threading.Event | None = None,
+    ) -> None:
+        try:
+            if warmup_device is not None:
+                status = self.storage.store.warmup_dfs_h2d(warmup_device)
+                if status != 0:
+                    logger.warning(
+                        "Mooncake load-thread H2D warm-up failed (rc=%s); "
+                        "the first load may incur initialization costs.",
+                        status,
+                    )
+        except Exception:
+            logger.warning("Mooncake load-thread H2D warm-up failed", exc_info=True)
+        finally:
+            if startup_ready is not None:
+                startup_ready.set()
         while True:
             task = self.load_queue.get()
             try:
