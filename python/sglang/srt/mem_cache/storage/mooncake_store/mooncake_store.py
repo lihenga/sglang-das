@@ -643,6 +643,57 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
                 == "distributed_storage_backend"
             )
+            from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+                mount_check_enabled,
+                split_dfs_path,
+                standalone_mount_endpoint,
+            )
+
+            mount_options = (extra_config or {}).get("_mooncake_dfs_mount_check")
+            if distributed_dfs:
+                from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+                    inject_dfs_health_config,
+                    resolve_dfs_health_config,
+                )
+
+                try:
+                    args = get_server_args()
+                except ValueError:
+                    args = None
+                # Resolve at the common storage entry point so startup,
+                # runtime attachment and direct/decode offload agree.
+                resolved_config = inject_dfs_health_config(extra_config, args)
+                dfs_health_config = resolve_dfs_health_config(
+                    dfs_health_config
+                    if dfs_health_config is not None
+                    else resolved_config["_mooncake_dfs_health_config"],
+                    server_args=args,
+                )
+                if mount_options is None:
+                    mount_options = resolved_config["_mooncake_dfs_mount_check"]
+            check_mount = distributed_dfs and mount_check_enabled(
+                mount_options["disabled"]
+            )
+            mount_root = None
+            mount_endpoint = None
+            if check_mount:
+                mount_root = os.environ.get("MOONCAKE_DFS_ROOT_DIR", "")
+                split_dfs_path(mount_root)
+                if not supports_feature(self.store, "dfs_health"):
+                    raise RuntimeError(
+                        "POSIX DFS mount inspection requires Mooncake DFS health/policy APIs"
+                    )
+                mount_endpoint = mount_options.get("endpoint")
+                if not mount_endpoint:
+                    if (
+                        torch.distributed.is_available()
+                        and torch.distributed.is_initialized()
+                        and torch.distributed.get_world_size() > 1
+                    ):
+                        raise RuntimeError(
+                            "Multi-rank DFS mount inspection requires the launcher-owned global service"
+                        )
+                    mount_endpoint = standalone_mount_endpoint()
             if distributed_dfs and not supports_feature(self.store, "dfs_health"):
                 logger.warning(
                     "Mooncake package lacks DFS health/policy APIs; preserving its "
@@ -669,6 +720,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self.store,
                     dfs_health_config,
                     defer_policy_application=coordinate_health_policy,
+                    mount_root=mount_root,
+                    mount_endpoint=mount_endpoint,
                 )
 
             self.local_rank = (
