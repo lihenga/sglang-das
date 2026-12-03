@@ -6,8 +6,8 @@ import socket
 import threading
 import time
 import unittest
-from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,13 +20,13 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+import sglang.srt.managers.scheduler as scheduler_module
 from sglang.srt.distributed.parallel_state import create_custom_parallel_group
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     PreparedHostPrefetch,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.managers.scheduler import Scheduler
-import sglang.srt.managers.scheduler as scheduler_module
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -50,8 +50,24 @@ class _FakeAdmissionLinker:
 
     def get_host_prefetch_admission_state(self, rid):
         states = {
-            0: {"a": "pending", "b": "terminal"},
-            1: {"a": "dfs_prefetched"},
+            0: {
+                "a": "pending",
+                "b": "terminal",
+                "capacity": "metadata_ready",
+                "capacity-dfs": "metadata_ready",
+                "capacity-memory": "metadata_ready",
+                "capacity-pending": "metadata_ready",
+                "capacity-terminal": "metadata_ready",
+                "capacity-untracked": "metadata_ready",
+            },
+            1: {
+                "a": "dfs_prefetched",
+                "capacity": "metadata_ready",
+                "capacity-dfs": "dfs_prefetched",
+                "capacity-memory": "no_prefetch_needed",
+                "capacity-pending": "pending",
+                "capacity-terminal": "terminal",
+            },
         }
         return states[0 if self.rank == 0 else 1].get(rid, "not_tracked")
 
@@ -127,12 +143,32 @@ def _distributed_round_worker(rank, world_size, port):
         # protocol, but uses the original PG. Rank 0 enters it first while
         # rank 1 enters the background protocol first.
         states = cache.get_waiting_queue_prefetch_admission_states(
-            ["a", "b"] if rank == 0 else ["a"]
+            [
+                "a",
+                "b",
+                "capacity",
+                "capacity-dfs",
+                "capacity-memory",
+                "capacity-pending",
+                "capacity-terminal",
+                "capacity-untracked",
+            ]
+            if rank == 0
+            else ["a"]
         )
         bg_thread.join(timeout=10)
         assert not bg_thread.is_alive(), "background prefetch round did not finish"
         assert not bg_errors, f"background prefetch failed: {bg_errors}"
-        assert states == {"a": "pending", "b": "terminal"}
+        assert states == {
+            "a": "pending",
+            "b": "terminal",
+            "capacity": "metadata_ready",
+            "capacity-dfs": "metadata_ready",
+            "capacity-memory": "metadata_ready",
+            "capacity-pending": "pending",
+            "capacity-terminal": "terminal",
+            "capacity-untracked": "terminal",
+        }, states
 
         acknowledgements = {}
         while True:
@@ -318,8 +354,12 @@ def _distributed_round_worker(rank, world_size, port):
         )
         ingress_scheduler._forward_launch_executor = ThreadPoolExecutor(max_workers=1)
         try:
-            batch = SimpleNamespace(spec_algorithm=SimpleNamespace(is_none=lambda: False))
-            with patch.object(scheduler_module, "TokenizedGenerateReqInput", FakeRequest):
+            batch = SimpleNamespace(
+                spec_algorithm=SimpleNamespace(is_none=lambda: False)
+            )
+            with patch.object(
+                scheduler_module, "TokenizedGenerateReqInput", FakeRequest
+            ):
                 assert (
                     ingress_scheduler._forward_with_waiting_queue_ingress(batch)
                     == "forward-result"
