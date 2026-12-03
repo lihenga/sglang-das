@@ -1069,19 +1069,11 @@ class Engine(EngineScoreMixin, EngineBase):
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
         # caller that catches the launch error still has the context it had.
-        from sglang.srt.arg_groups.overrides import declare_late_resolution
         from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+            mount_service_environment,
             start_mount_service,
         )
 
-        dfs_mount_service = start_mount_service(server_args)
-        declare_late_resolution(
-            server_args,
-            "dfs_mount_service",
-            mooncake_dfs_mount_check_endpoint=(
-                dfs_mount_service.endpoint if dfs_mount_service is not None else None
-            ),
-        )
         context_before_publish = snapshot_context()
         publish(server_args, role="tokenizer")
 
@@ -1120,8 +1112,6 @@ class Engine(EngineScoreMixin, EngineBase):
                     server_args
                 )
         except BaseException:
-            if dfs_mount_service is not None:
-                dfs_mount_service.close()
             restore_context(context_before_publish)
             raise
 
@@ -1131,10 +1121,12 @@ class Engine(EngineScoreMixin, EngineBase):
         launch_kwargs = (
             {"placement_group": placement_group} if placement_group is not None else {}
         )
+        dfs_mount_service = start_mount_service(server_args)
         try:
-            scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-                server_args, port_args, run_scheduler_process_func, **launch_kwargs
-            )
+            with mount_service_environment(dfs_mount_service):
+                scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
+                    server_args, port_args, run_scheduler_process_func, **launch_kwargs
+                )
         except BaseException:
             if dfs_mount_service is not None:
                 dfs_mount_service.close()

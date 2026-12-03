@@ -1,4 +1,4 @@
-"""POSIX DFS mount inspection and one launcher-owned service for all ranks.
+"""POSIX DFS mount inspection and one launcher-owned service per node.
 
 Only the service reads procfs. Subscribers exchange control/state messages over
 an authenticated loopback socket; they never inspect the filesystem themselves.
@@ -15,6 +15,7 @@ import secrets
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable
 
@@ -26,10 +27,21 @@ _FILESYSTEMS = {"parastor", "storage", "kingstorage", "hdcfs", "storage_uni"}
 _EXCLUDED = {"dcache", "icache", "param", "pgcache"}
 _ESCAPE = re.compile(r"\\([0-7]{3})")
 _MAX_MESSAGE = 65536
+_MOUNT_ENDPOINT_ENV = "_SGLANG_MOONCAKE_DFS_MOUNT_ENDPOINT"
+_launch_environment_lock = threading.RLock()
 
 
 def mount_check_enabled(disabled: bool = False) -> bool:
     return not disabled and os.environ.get("MOONCAKE_DFS_FS_ADAPTER") == "posix"
+
+
+def mount_check_disabled(server_args) -> bool:
+    # Ray actors may run on another host or in another mount namespace. The
+    # launcher's loopback endpoint and mount evidence cannot be used there.
+    return bool(
+        getattr(server_args, "disable_mooncake_dfs_mount_check", False)
+        or getattr(server_args, "use_ray", False)
+    )
 
 
 def split_dfs_path(root: str) -> tuple[str, ...]:
@@ -38,6 +50,36 @@ def split_dfs_path(root: str) -> tuple[str, ...]:
     root = posixpath.normpath("/" + root.lstrip("/"))
     parts = root.strip("/").split("/") if root != "/" else []
     return tuple("/" + "/".join(parts[:i]) for i in range(1, len(parts) + 1))
+
+
+def resolve_mount_root() -> str | None:
+    """Resolve explicit POSIX roots without guessing the native package default.
+
+    Native packages can supply their own default. When neither environment
+    variable specifies a root, retain native I/O probes and skip mount inspection.
+    """
+    root = os.environ.get("MOONCAKE_DFS_ROOT_DIR") or os.environ.get(
+        "MOONCAKE_DISTRIBUTED_ROOT_DIR"
+    )
+    if not root:
+        logger.warning(
+            "No explicit Mooncake DFS root is configured; skipping mount inspection "
+            "because the native default is unknown. DFS I/O health probes remain enabled"
+        )
+        return None
+    try:
+        if "\x00" in root:
+            raise ValueError("DFS root contains a null byte")
+        root = posixpath.abspath(root)
+        split_dfs_path(root)
+        return root
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Cannot resolve Mooncake DFS root for mount inspection: %s; "
+            "skipping mount inspection and retaining DFS I/O health probes",
+            exc,
+        )
+        return None
 
 
 @dataclass(frozen=True)
@@ -135,9 +177,19 @@ def _mount_view() -> str:
         return "unavailable"
 
 
-def _receive(stream: socket.socket) -> dict:
+def _set_deadline(stream: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("DFS mount IPC message deadline exceeded")
+    stream.settimeout(remaining)
+
+
+def _receive(stream: socket.socket, deadline: float | None = None) -> dict:
+    if deadline is None:
+        deadline = time.monotonic() + 1.0
     data = bytearray()
     while b"\n" not in data:
+        _set_deadline(stream, deadline)
         block = stream.recv(4096)
         if not block:
             raise ConnectionError("Mount service closed the connection")
@@ -147,7 +199,11 @@ def _receive(stream: socket.socket) -> dict:
     return json.loads(data.split(b"\n", 1)[0])
 
 
-def _send(stream: socket.socket, message: dict) -> None:
+def _send(
+    stream: socket.socket, message: dict, deadline: float | None = None
+) -> None:
+    if deadline is not None:
+        _set_deadline(stream, deadline)
     stream.sendall(json.dumps(message).encode() + b"\n")
 
 
@@ -178,6 +234,7 @@ class MountHealthService:
         self._first = True
         self._next_check = 0.0
         self._last_diagnostic = 0.0
+        self._last_iteration_warning = float("-inf")
 
     def start(self) -> None:
         if self._thread is not None:
@@ -279,8 +336,8 @@ class MountHealthService:
                 except socket.timeout:
                     continue
                 with connection:
-                    connection.settimeout(0.5)
-                    request = _receive(connection)
+                    deadline = time.monotonic() + 0.5
+                    request = _receive(connection, deadline)
                     if not secrets.compare_digest(
                         request.get("token", ""), self._token
                     ):
@@ -290,14 +347,29 @@ class MountHealthService:
                         response = {"present": self.mount_present}
                     except (ValueError, KeyError, TypeError) as exc:
                         response = {"error": str(exc)}
-                    _send(connection, response)
+                    _send(connection, response, deadline)
             except Exception:
-                if not self._stop.is_set():
+                now = time.monotonic()
+                if not self._stop.is_set() and now - self._last_iteration_warning >= 60:
+                    self._last_iteration_warning = now
                     logger.exception("DFS mount service iteration failed")
 
 
 def start_mount_service(server_args):
-    """Called once by the launcher, before rank processes are spawned."""
+    """Start a node-local service only for configured Mooncake storage users."""
+    uses_mooncake = (
+        getattr(server_args, "hicache_storage_backend", None) == "mooncake"
+        and (
+            getattr(server_args, "enable_hierarchical_cache", False)
+            or getattr(server_args, "disaggregation_decode_enable_offload_kvcache", False)
+        )
+    ) or (
+        getattr(server_args, "enable_unified_cache_external_linker", False)
+        and getattr(server_args, "unified_cache_external_linker_backend", None)
+        == "mooncake"
+    )
+    if not uses_mooncake:
+        return None
     if not mount_check_enabled(
         getattr(server_args, "disable_mooncake_dfs_mount_check", False)
     ):
@@ -307,21 +379,59 @@ def start_mount_service(server_args):
         != "distributed_storage_backend"
     ):
         return None
-    if getattr(server_args, "nnodes", 1) != 1:
-        raise ValueError(
-            "Global DFS mount inspection requires a shared local mount view; multi-node coverage is not configured"
+    if mount_check_disabled(server_args):
+        logger.warning(
+            "Skipping launcher-local DFS mount inspection under Ray because "
+            "scheduler actors may run on other nodes; DFS I/O health probes remain enabled"
         )
+        return None
+    # Each non-Ray launcher spawns only its node's schedulers. Each node gets
+    # its own loopback endpoint, independent of the total number of nodes.
     service = MountHealthService()
     service.start()
     atexit.register(service.close)
     return service
 
 
+@contextmanager
+def mount_service_environment(service):
+    """Expose the private endpoint only while spawning this launcher's children.
+
+    Spawned schedulers (and their children) retain their inherited value for
+    runtime storage attachment. Restore the parent even on launch failure so
+    later engines cannot inherit a closed service or another engine's token.
+    Serialize these scopes because the process environment is shared by threads.
+    """
+    with _launch_environment_lock:
+        previous = os.environ.get(_MOUNT_ENDPOINT_ENV)
+        try:
+            if service is None:
+                os.environ.pop(_MOUNT_ENDPOINT_ENV, None)
+            else:
+                os.environ[_MOUNT_ENDPOINT_ENV] = service.endpoint
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(_MOUNT_ENDPOINT_ENV, None)
+            else:
+                os.environ[_MOUNT_ENDPOINT_ENV] = previous
+
+
+def inherited_mount_endpoint() -> str | None:
+    """Read scheduler-only launch state, never public ServerArgs configuration."""
+    return os.environ.get(_MOUNT_ENDPOINT_ENV)
+
+
 class MountHealthSubscriber:
     """A rank-local IPC subscriber; this thread performs no mount inspection."""
 
     def __init__(
-        self, endpoint: str, root: str, config: dict, on_state: Callable[[bool], None]
+        self,
+        endpoint: str,
+        root: str,
+        config: dict,
+        on_state: Callable[[bool], None],
+        on_ipc_state: Callable[[bool], None] | None = None,
     ):
         split_dfs_path(root)
         self._port, self._token = json.loads(endpoint)
@@ -332,23 +442,32 @@ class MountHealthSubscriber:
             "config": config,
         }
         self._on_state = on_state
+        self._on_ipc_state = on_ipc_state or (lambda _: None)
+        self._interval_s = config["probe_interval_s"]
+        self._failure_timeout_s = config["failure_threshold"] * self._interval_s
+        self._failure_since = None
         self._stop = threading.Event()
         self._thread = None
-        self._last_diagnostic = 0.0
+        self._last_diagnostic = float("-inf")
+        self._last_callback_warning = float("-inf")
 
     def _fetch(self) -> bool:
+        deadline = time.monotonic() + 1.0
         with socket.create_connection(("127.0.0.1", self._port), timeout=1.0) as stream:
-            _send(stream, self._request)
-            response = _receive(stream)
+            _send(stream, self._request, deadline)
+            response = _receive(stream, deadline)
         if "error" in response:
             raise ValueError(response["error"])
-        return response["present"] is True
+        if type(response["present"]) is not bool:
+            raise ValueError("DFS mount service returned an invalid mount state")
+        return response["present"]
 
     def start(self) -> None:
         if self._thread is not None:
             return
-        # Registration errors (including mismatched config) must fail startup.
-        self._on_state(self._fetch())
+        # The manager starts fail-closed. IPC failure is not evidence of an
+        # unmount, and registration failures must not prevent startup.
+        self._poll_once()
         self._thread = threading.Thread(
             target=self._run, name="mooncake-dfs-mount-subscriber", daemon=True
         )
@@ -359,24 +478,40 @@ class MountHealthSubscriber:
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=1.5)
 
+    def _poll_once(self) -> None:
+        started = time.monotonic()
+        try:
+            present = self._fetch()
+        except Exception:
+            now = time.monotonic()
+            if self._failure_since is None:
+                self._failure_since = started
+            if now - self._last_diagnostic >= 60:
+                logger.warning(
+                    "DFS mount service unavailable; closing DFS access only after "
+                    "%.1fs of continuous IPC failure",
+                    self._failure_timeout_s,
+                    exc_info=True,
+                )
+                self._last_diagnostic = now
+            if now - self._failure_since >= self._failure_timeout_s:
+                self._on_ipc_state(False)
+            return
+        self._failure_since = None
+        # Deliver explicit mount evidence before lifting the IPC restriction.
+        self._on_state(present)
+        self._on_ipc_state(True)
+
     def _run(self) -> None:
-        while not self._stop.wait(0.2):
+        while not self._stop.wait(self._interval_s):
             try:
-                present = self._fetch()
-            except Exception:
-                present = False
-                now = time.monotonic()
-                if now - self._last_diagnostic >= 60:
-                    logger.warning(
-                        "DFS mount service unavailable; closing mount permission",
-                        exc_info=True,
-                    )
-                    self._last_diagnostic = now
-            try:
-                self._on_state(present)
+                self._poll_once()
             except Exception:
                 # Retry policy application even when the state did not change.
-                logger.exception("DFS mount subscriber policy application failed")
+                now = time.monotonic()
+                if now - self._last_callback_warning >= 60:
+                    self._last_callback_warning = now
+                    logger.exception("DFS mount subscriber policy application failed")
 
 
 _standalone_lock = threading.Lock()
