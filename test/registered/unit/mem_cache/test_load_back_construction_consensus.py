@@ -109,6 +109,7 @@ def _prefetch_backend(other_holder, claim="ok"):
     linker.prepared_load_sessions = {SESSION: ["k0"]}
     linker.session_refcounts = {"k0": 2 if other_holder else 1}
     linker.session_sources = {"k0": "dfs"}
+    linker.session_refresh_age_s = 0
     if other_holder:
         linker.prepared_load_sessions["other"] = ["k0"]
     if claim == "fail":
@@ -121,22 +122,26 @@ def _prefetch_backend(other_holder, claim="ok"):
 
         linker.claim_ready_host_prefetch = raising_claim
     ended = []
-    linker.pool_group = types.SimpleNamespace(resolve_transfers=lambda transfers, **_: transfers)
+    linker.pool_group = types.SimpleNamespace(
+        resolve_transfers=lambda transfers, **_: transfers
+    )
     linker.storage = types.SimpleNamespace(
         _get_hybrid_page_component_keys=lambda keys, transfer: (["k0"], None),
         _tag_keys=lambda keys: keys,
         store=types.SimpleNamespace(
-            batch_get_session_start_with_sources=lambda keys: ([0] * len(keys), ["dfs"] * len(keys)),
+            batch_get_session_start_with_sources=lambda keys: (
+                [0] * len(keys),
+                ["dfs"] * len(keys),
+            ),
             batch_get_session_refresh=lambda keys: [0] * len(keys),
             batch_get_session_end=lambda keys: ended.append(list(keys)),
-        )
+        ),
     )
     return linker, ended
 
 
 def _no_prefetch_needed_backend():
-    """A real Mooncake linker whose "r" entry needed no DFS read: its session
-    was already released, only the existence check of its keys is stubbed."""
+    """A real linker retaining a memory-ready session; native refresh is stubbed."""
     linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
     linker.host_prefetch_enabled = True
     linker.host_prefetch_lock = threading.Lock()
@@ -149,17 +154,22 @@ def _no_prefetch_needed_backend():
             "no_prefetch_keys": ["k0"],
         }
     }
-    linker.prepared_load_sessions = {}
-    linker.session_refcounts = {}
-    linker.session_sources = {}
+    linker.prepared_load_sessions = {SESSION: ["k0"]}
+    linker.session_refcounts = {"k0": 1}
+    linker.session_sources = {"k0": "memory"}
     ended = []
-    linker.pool_group = types.SimpleNamespace(resolve_transfers=lambda transfers, **_: transfers)
+    linker.pool_group = types.SimpleNamespace(
+        resolve_transfers=lambda transfers, **_: transfers
+    )
     linker.storage = types.SimpleNamespace(
         _get_hybrid_page_component_keys=lambda keys, transfer: (["k0"], None),
         _tag_keys=lambda keys: keys,
         _batch_exist=lambda keys: [1] * len(keys),
         store=types.SimpleNamespace(
-            batch_get_session_start_with_sources=lambda keys: ([0] * len(keys), ["memory"] * len(keys)),
+            batch_get_session_start_with_sources=lambda keys: (
+                [0] * len(keys),
+                ["memory"] * len(keys),
+            ),
             batch_get_session_refresh=lambda keys: [0] * len(keys),
             batch_get_session_end=lambda keys: ended.append(list(keys)),
         ),
@@ -215,6 +225,16 @@ SCENARIOS = {
     "mixed_claim_fails_one_rank": ("mixed", {}, False, {0: "fail"}),
     "mixed_claim_raises_one_rank": ("mixed", {}, False, {1: "raise"}),
     "mixed_build_raises_on_no_prefetch_rank": ("mixed", {3: (1, "raise")}, False, {}),
+    "prefetch_unready_one_rank": ("prefetch", {}, False, {}),
+    "prefetch_invalid_one_rank": ("prefetch", {}, False, {}),
+    "mixed_invalid_memory_one_rank": ("mixed", {}, False, {}),
+    "capacity_all_built": ("capacity", {}, False, {}),
+    "all_capacity_all_built": ("all_capacity", {}, False, {}),
+    "capacity_build_fails": ("capacity", {2: (0, "none")}, False, {}),
+    "capacity_fails_with_other_holder": ("capacity", {2: (0, "none")}, True, {}),
+    "capacity_claim_fails": ("capacity", {}, False, {2: "fail"}),
+    "capacity_claim_raises": ("capacity", {}, False, {2: "raise"}),
+    "capacity_invalid_one_rank": ("capacity", {}, False, {}),
     "disabled_layer_split_none": (
         "disabled_layer_split",
         {3: (1, "none")},
@@ -291,7 +311,12 @@ def _rank(rank, world_size, port, results):
         for name, (path, failures, other_holder, claims) in SCENARIOS.items():
             prefetch_enabled = not path.startswith("disabled_")
             has_layer_split_revalidation = path != "disabled_no_layer_split"
-            has_prefetched_hit = path in ("prefetch", "mixed")
+            has_prefetched_hit = path in (
+                "prefetch",
+                "mixed",
+                "capacity",
+                "all_capacity",
+            )
             # One allocator pair for all repeats: a leak accumulates.
             components = [FakeComponent(PoolName.KV), FakeComponent(PoolName.SWA)]
             if rank in failures:
@@ -314,16 +339,33 @@ def _rank(rank, world_size, port, results):
                     # existing cases stop here to model a stale-key miss.
                     return not prefetch_enabled
 
-                no_prefetch = path == "mixed" and rank in NO_PREFETCH_NEEDED_RANKS
+                no_prefetch = (
+                    path == "mixed" and rank in NO_PREFETCH_NEEDED_RANKS
+                ) or (path == "capacity" and rank == 3)
                 if no_prefetch:
                     backend, ended = _no_prefetch_needed_backend()
                 elif has_prefetched_hit:
                     backend, ended = _prefetch_backend(other_holder, claim)
+                    if path == "all_capacity" or (path == "capacity" and rank == 2):
+                        backend.host_prefetch_entries["r"]["state"] = "metadata_ready"
                 else:
                     backend, ended = MagicMock(), None
+                if rank == 2:
+                    if name == "prefetch_unready_one_rank":
+                        backend.host_prefetch_entries["r"]["state"] = "reading"
+                    elif name in {
+                        "prefetch_invalid_one_rank",
+                        "mixed_invalid_memory_one_rank",
+                        "capacity_invalid_one_rank",
+                    }:
+                        backend.storage.store.batch_get_session_refresh = lambda keys: [
+                            -1
+                        ] * len(keys)
                 if path.startswith("normal_session") and rank == 2:
                     if path.endswith("raise"):
-                        backend.prepare_load.side_effect = RuntimeError("refresh failed")
+                        backend.prepare_load.side_effect = RuntimeError(
+                            "refresh failed"
+                        )
                     else:
                         backend.prepare_load.return_value = False
                 backend.revalidate_load = revalidate_load
@@ -381,10 +423,10 @@ def _rank(rank, world_size, port, results):
                         ),
                         len(reductions),
                         (
-                            len(reductions[2])
+                            len(reductions[1])
                             if has_prefetched_hit
-                            and len(reductions) > 2
-                            and isinstance(reductions[2], list)
+                            and len(reductions) > 1
+                            and isinstance(reductions[1], list)
                             else None
                         ),
                     )
@@ -421,8 +463,8 @@ class TestConstructionConsensus(CustomTestCase):
             outcomes = [results[rank] for rank in range(4)]
 
         # (result, allocated, revalidations, session released, reductions,
-        #  length of the third reduction)
-        miss_prefetch = ("miss", [0, 0], 0, True, 3, 2)
+        #  length of the second reduction)
+        miss_prefetch = ("miss", [0, 0], 0, True, 2, 2)
         expected = {
             "normal_second_component_none": ("miss", [0, 0], 0, None, 1, None),
             "normal_session_fails_one_rank": ("miss", [0, 0], 0, None, 1, None),
@@ -430,25 +472,36 @@ class TestConstructionConsensus(CustomTestCase):
             # The raising rank re-raises (see overrides); the others miss.
             "normal_first_component_raises": ("miss", [0, 0], 0, None, 1, None),
             "normal_component_assert": ("miss", [0, 0], 0, None, 1, None),
-            # ready, valid, then [claimed, constructed] in one reduction.
+            # ready/valid, then [claimed, constructed].
             "prefetch_one_rank_fails": miss_prefetch,
             "prefetch_second_component_raises": miss_prefetch,
             "prefetch_fails_with_other_holder": miss_prefetch,
             # Everyone built, a claim failed: free, then the normal path builds
             # again, agrees once more and reaches revalidate_load.
-            "prefetch_claim_fails_one_rank": ("miss", [0, 0], 0, True, 4, 2),
+            "prefetch_claim_fails_one_rank": ("miss", [0, 0], 0, True, 3, 2),
             # A build failure wins: a miss without retrying the normal path.
             "prefetch_build_and_claim_fail": miss_prefetch,
             "prefetch_claim_raises_one_rank": miss_prefetch,
             "prefetch_component_assert": miss_prefetch,
             # Ranks 2 and 3 needed no DFS read; the agreement is the same.
-            "mixed_all_built": ("prepare", [1, 1], 0, None, 3, 2),
+            "mixed_all_built": ("prepare", [1, 1], 0, None, 2, 2),
             "mixed_one_rank_none": miss_prefetch,
-            "mixed_claim_fails_one_rank": ("miss", [0, 0], 0, True, 4, 2),
+            "mixed_claim_fails_one_rank": ("miss", [0, 0], 0, True, 3, 2),
             "mixed_claim_raises_one_rank": miss_prefetch,
             "mixed_build_raises_on_no_prefetch_rank": miss_prefetch,
-            # Three reductions, built once, straight on to PREPARE.
-            "prefetch_all_built": ("prepare", [1, 1], 0, None, 3, 2),
+            # Any unready/invalid rank sends everyone through normal preparation.
+            "prefetch_unready_one_rank": ("prepare", [1, 1], 0, None, 2, None),
+            "prefetch_invalid_one_rank": ("prepare", [1, 1], 0, None, 2, None),
+            "mixed_invalid_memory_one_rank": ("prepare", [1, 1], 0, None, 2, None),
+            "capacity_all_built": ("prepare", [1, 1], 0, None, 2, 2),
+            "all_capacity_all_built": ("prepare", [1, 1], 0, None, 2, 2),
+            "capacity_build_fails": miss_prefetch,
+            "capacity_fails_with_other_holder": miss_prefetch,
+            "capacity_claim_fails": ("miss", [0, 0], 0, True, 3, 2),
+            "capacity_claim_raises": miss_prefetch,
+            "capacity_invalid_one_rank": ("prepare", [1, 1], 0, None, 2, None),
+            # Two reductions, built once, straight on to PREPARE.
+            "prefetch_all_built": ("prepare", [1, 1], 0, None, 2, 2),
             # Preparation already established a lease; skip the existence RPC.
             "all_built": ("prepare", [1, 1], 0, None, 1, None),
             # Prefetch disabled still agrees on construction before either
@@ -457,9 +510,12 @@ class TestConstructionConsensus(CustomTestCase):
             "disabled_no_layer_split_none": ("miss", [0, 0], 0, None, 2, None),
             "disabled_all_built": ("prepare", [1, 1], 1, None, 2, None),
         }
+
         # The rank whose build or claim raised re-raises after the same
         # agreement and cleanup; nobody retries the normal path.
-        raised_prefetch = lambda message: (f"raised:{message}", [0, 0], 0, True, 3, 2)
+        def raised_prefetch(message):
+            return (f"raised:{message}", [0, 0], 0, True, 2, 2)
+
         overrides = {
             ("normal_first_component_raises", 1): (
                 "raised:build failed",
@@ -481,6 +537,7 @@ class TestConstructionConsensus(CustomTestCase):
             ("prefetch_claim_raises_one_rank", 2): raised_prefetch("claim failed"),
             ("prefetch_component_assert", 1): raised_prefetch("tree invariant broken"),
             ("mixed_claim_raises_one_rank", 1): raised_prefetch("claim failed"),
+            ("capacity_claim_raises", 2): raised_prefetch("claim failed"),
             ("mixed_build_raises_on_no_prefetch_rank", 3): raised_prefetch(
                 "build failed"
             ),
@@ -555,7 +612,7 @@ class TestInterruptDuringConstruction(CustomTestCase):
 
     def test_prefetch_path(self):
         reductions, first, backend = self._load_back(prefetch=True)
-        self.assertEqual(reductions, [1, 1, [1, 0]])
+        self.assertEqual(reductions, [1, [1, 0]])
         self.assertEqual(first.allocated, 0)
         backend.cancel_host_prefetch.assert_called_with("r")
 
@@ -566,18 +623,18 @@ class TestInterruptDuringConstruction(CustomTestCase):
         reductions, first, backend = self._load_back(
             prefetch=True, second_failure=None, claim_error=BuildStop()
         )
-        self.assertEqual(reductions, [1, 1, [0, 0]])
+        self.assertEqual(reductions, [1, [0, 0]])
         self.assertEqual(first.allocated, 0)
         backend.cancel_host_prefetch.assert_called_with("r")
 
-    def test_no_prefetch_needed_cancel_interrupt(self):
+    def test_no_prefetch_needed_claim_interrupt(self):
         reductions, first, backend = self._load_back(
             prefetch=True,
             second_failure=None,
             status="no_prefetch_needed",
-            cancel_error=BuildStop(),
+            claim_error=BuildStop(),
         )
-        self.assertEqual(reductions, [1, 1, [0, 0]])
+        self.assertEqual(reductions, [1, [0, 0]])
         self.assertEqual(first.allocated, 0)
 
 
@@ -587,6 +644,16 @@ class TestCleanupAfterDisagreement(CustomTestCase):
 
     _load_back = TestInterruptDuringConstruction._load_back
 
+    def test_memory_ready_cancel_interrupt_after_build_failure(self):
+        reductions, first, backend = self._load_back(
+            prefetch=True,
+            status="no_prefetch_needed",
+            cancel_error=BuildStop(),
+        )
+        self.assertEqual(reductions, [1, [1, 0]])
+        self.assertEqual(first.allocated, 0)
+        backend.cancel_host_prefetch.assert_called_once_with("r")
+
     def test_build_error_stays_primary_when_abort_fails(self):
         reductions, _, backend = self._load_back(
             prefetch=True,
@@ -595,7 +662,7 @@ class TestCleanupAfterDisagreement(CustomTestCase):
             abort_error=ValueError("abort failed"),
         )
         self.assertEqual(str(self.raised), "build failed")
-        self.assertEqual(reductions, [1, 1, [1, 0]])
+        self.assertEqual(reductions, [1, [1, 0]])
         backend.cancel_host_prefetch.assert_called_with("r")
 
     def test_claim_error_stays_primary_when_abort_fails(self):
@@ -607,7 +674,7 @@ class TestCleanupAfterDisagreement(CustomTestCase):
             abort_error=ValueError("abort failed"),
         )
         self.assertEqual(str(self.raised), "claim failed")
-        self.assertEqual(reductions, [1, 1, [0, 0]])
+        self.assertEqual(reductions, [1, [0, 0]])
         backend.cancel_host_prefetch.assert_called_with("r")
 
     def test_abort_error_raised_without_pending_error(self):
@@ -619,7 +686,7 @@ class TestCleanupAfterDisagreement(CustomTestCase):
             abort_error=ValueError("abort failed"),
         )
         self.assertEqual(str(self.raised), "abort failed")
-        self.assertEqual(reductions, [1, 1, [1, 0]])
+        self.assertEqual(reductions, [1, [1, 0]])
         backend.cancel_host_prefetch.assert_called_with("r")
 
     def test_cancel_error_raised_after_successful_abort(self):

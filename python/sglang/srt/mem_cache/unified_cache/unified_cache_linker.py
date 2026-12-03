@@ -102,9 +102,7 @@ class UnifiedCacheLinker(ABC):
         """Prepare a normal load while it can still degrade to a cache miss."""
         return False
 
-    def submit_host_prefetch(
-        self, rid: str, transfers: list[PoolTransfer]
-    ) -> bool:
+    def submit_host_prefetch(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         """Queue a request-scoped host prefetch without allocating device pages."""
         return False
 
@@ -235,7 +233,7 @@ class UnifiedCacheLinkerWrapper:
         # this dict or the cache tree.
         self.pending_host_prefetch_submissions: (
             dict[str, tuple[PreparedHostPrefetch, ExternalCacheHitMarker]] | None
-        ) = {} if self._waiting_queue_prefetch_enabled else None
+        ) = ({} if self._waiting_queue_prefetch_enabled else None)
         # Loads in flight, each pinning its inserted endpoint until DMA
         # completes. The anchor is the request's node before the load, so a
         # failed load can walk back exactly the chain it published. Under PP
@@ -295,6 +293,8 @@ class UnifiedCacheLinkerWrapper:
             return "dfs_prefetched"
         if tracked and status == "no_prefetch_needed":
             return "no_prefetch_needed"
+        if tracked and status == "metadata_ready":
+            return "metadata_ready"
         if not tracked and status is None:
             return "not_tracked"
         return "terminal"
@@ -331,7 +331,11 @@ class UnifiedCacheLinkerWrapper:
                             name=transfer.name,
                             host_indices=transfer.host_indices,
                             device_indices=transfer.device_indices,
-                            keys=(list(transfer.keys) if transfer.keys is not None else None),
+                            keys=(
+                                list(transfer.keys)
+                                if transfer.keys is not None
+                                else None
+                            ),
                             hit_policy=transfer.hit_policy,
                             nodes_to_load=transfer.nodes_to_load,
                             indices_from_pool=transfer.indices_from_pool,
@@ -466,9 +470,9 @@ class UnifiedCacheLinkerWrapper:
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
 
         if prefetched_hit is not None:
-            expected_len = prefetched_hit.device_hit_len + len(
-                prefetched_hit.tail_hashes
-            ) * page
+            expected_len = (
+                prefetched_hit.device_hit_len + len(prefetched_hit.tail_hashes) * page
+            )
             current_prefix = key[:expected_len]
             same_prefix = (
                 current_prefix.extra_key == prefetched_hit.prefix_key.extra_key
@@ -493,9 +497,11 @@ class UnifiedCacheLinkerWrapper:
                     host_hit_length=hit_tokens,
                     swa_host_hit_length=max(
                         result.swa_host_hit_length,
-                        min(len(swa_transfer.keys), hit_pages) * page
-                        if swa_transfer is not None
-                        else 0,
+                        (
+                            min(len(swa_transfer.keys), hit_pages) * page
+                            if swa_transfer is not None
+                            else 0
+                        ),
                     ),
                     mamba_host_hit_length=max(
                         result.mamba_host_hit_length,
@@ -705,29 +711,27 @@ class UnifiedCacheLinkerWrapper:
         )
         if prefetched:
             status = self.cache_linker.get_host_prefetch_status(req.rid)
-            locally_complete = status in {"dfs_prefetched", "no_prefetch_needed"}
-            ready = torch.tensor(int(locally_complete), dtype=torch.int)
-            cache._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
-            if int(ready.item()) == 0:
-                self.cache_linker.cancel_host_prefetch(req.rid)
-                self.hit_markers[req.rid] = hit
-                return self.load_back(req)
-
-            # Every rank must reach the reduction below, so any local failure,
-            # including an exception, becomes a local False.
+            locally_complete = status in {
+                "dfs_prefetched",
+                "no_prefetch_needed",
+                "metadata_ready",
+            }
+            # Validation is local; combine readiness and lease validity in one
+            # agreement before any rank builds or claims a load.
             try:
-                if status == "no_prefetch_needed":
-                    # Its session was released while queued; re-check that
-                    # the keys survived so eviction falls back to the normal
-                    # path instead of failing the later load.
+                if not locally_complete:
+                    locally_valid = False
+                elif status == "no_prefetch_needed":
+                    # Memory-ready entries retain their session just like DFS
+                    # entries; validate its lease before claiming it.
                     locally_valid = self.cache_linker.revalidate_no_prefetch_needed(
                         req.rid
                     )
                 else:
-                    locally_valid = (
-                        status == "dfs_prefetched"
-                        and self.cache_linker.revalidate_host_prefetch(req.rid)
-                    )
+                    locally_valid = status in {
+                        "dfs_prefetched",
+                        "metadata_ready",
+                    } and self.cache_linker.revalidate_host_prefetch(req.rid)
             except BaseException:
                 locally_valid = False
             valid = torch.tensor(int(locally_valid), dtype=torch.int)
@@ -745,16 +749,11 @@ class UnifiedCacheLinkerWrapper:
             # Build before claiming so that the claim reduction also carries
             # the construction verdict: one reduction instead of two.
             component_transfers, constructed, build_error = self._build_load_transfers(
-                req, tail_hashes, prepare_session=status == "no_prefetch_needed"
+                req, tail_hashes
             )
-            prepared_locally = status == "no_prefetch_needed" and constructed
             claim_error: BaseException | None = None
             try:
-                if status == "no_prefetch_needed":
-                    self.cache_linker.cancel_host_prefetch(req.rid)
-                    claimed = True
-                else:
-                    claimed = self.cache_linker.claim_ready_host_prefetch(req.rid)
+                claimed = self.cache_linker.claim_ready_host_prefetch(req.rid)
             except BaseException as error:
                 # Still join the reduction below, then re-raise after cleanup.
                 # Reporting "not constructed" sends every rank to the miss exit
@@ -779,7 +778,6 @@ class UnifiedCacheLinkerWrapper:
                     prefix_len,
                     cancel_prefetch=True,
                     pending=build_error if build_error is not None else claim_error,
-                    release_session=prepared_locally,
                 )
                 if not constructed_all:
                     # Building failed somewhere: a miss, as on the normal path.
@@ -808,7 +806,8 @@ class UnifiedCacheLinkerWrapper:
                     prefix_len,
                     cancel_prefetch=False,
                     pending=build_error,
-                    release_session=constructed and self._waiting_queue_prefetch_enabled,
+                    release_session=constructed
+                    and self._waiting_queue_prefetch_enabled,
                 )
                 return empty_indices, req.last_node
             # With prefetch enabled, session start/refresh already checked
