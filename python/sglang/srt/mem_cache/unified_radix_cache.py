@@ -555,10 +555,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def waiting_queue_prefetch_enabled(self) -> bool:
         """Rank-consistent switch resolved when the linker was built."""
-        return (
-            self.linker is not None
-            and self.linker.waiting_queue_prefetch_enabled()
-        )
+        return self.linker is not None and self.linker.waiting_queue_prefetch_enabled()
 
     def disable_waiting_queue_prefetch(self) -> None:
         if self.linker is not None:
@@ -569,9 +566,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
         return self.linker.prefetch_to_host(req)
 
-    def prepare_external_linker_prefetch(
-        self, req
-    ) -> Optional[PreparedHostPrefetch]:
+    def prepare_external_linker_prefetch(self, req) -> Optional[PreparedHostPrefetch]:
         if self.linker is None:
             return None
         return self.linker.prepare_host_prefetch(req)
@@ -607,18 +602,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
         all_rids = list(dict.fromkeys(rids))
         has_rids = torch.tensor([int(bool(all_rids))], dtype=torch.int)
-        self._all_reduce_attn_groups(
-            has_rids, torch.distributed.ReduceOp.MAX
-        )
+        self._all_reduce_attn_groups(has_rids, torch.distributed.ReduceOp.MAX)
         if int(has_rids.item()) == 0:
             return {}
 
         for group in groups:
             gathered = [None] * torch.distributed.get_world_size(group=group)
             torch.distributed.all_gather_object(gathered, all_rids, group=group)
-            all_rids = sorted(
-                {rid for rank_rids in gathered for rid in rank_rids}
-            )
+            all_rids = sorted({rid for rank_rids in gathered for rid in rank_rids})
 
         if not all_rids:
             return {}
@@ -628,12 +619,15 @@ class UnifiedRadixCache(BasePrefixCache):
             "pending",
             "dfs_prefetched",
             "no_prefetch_needed",
+            "metadata_ready",
             "terminal",
         )
         local_states = [
-            "not_tracked"
-            if self.linker is None
-            else self.linker.get_host_prefetch_admission_state(rid)
+            (
+                "not_tracked"
+                if self.linker is None
+                else self.linker.get_host_prefetch_admission_state(rid)
+            )
             for rid in all_rids
         ]
         counts = torch.tensor(
@@ -646,16 +640,23 @@ class UnifiedRadixCache(BasePrefixCache):
         self._all_reduce_attn_groups(counts, torch.distributed.ReduceOp.SUM)
 
         def state_from_counts(row) -> str:
-            not_tracked, pending, dfs_prefetched, no_prefetch_needed, terminal = (
-                int(value) for value in row
-            )
+            (
+                not_tracked,
+                pending,
+                dfs_prefetched,
+                no_prefetch_needed,
+                metadata_ready,
+                terminal,
+            ) = (int(value) for value in row)
             # PENDING wins: an in-flight native read owns its private session
             # and must finish before any rank can fall back to normal load.
             if pending:
                 return "pending"
-            completed = dfs_prefetched + no_prefetch_needed
+            completed = dfs_prefetched + no_prefetch_needed + metadata_ready
             if terminal or (not_tracked and completed):
                 return "terminal"
+            if metadata_ready:
+                return "metadata_ready"
             if dfs_prefetched:
                 return "dfs_prefetched"
             if no_prefetch_needed:
@@ -665,8 +666,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return "terminal"
 
         return {
-            rid: state_from_counts(counts[index])
-            for index, rid in enumerate(all_rids)
+            rid: state_from_counts(counts[index]) for index, rid in enumerate(all_rids)
         }
 
     def cancel_waiting_queue_prefetch(self, rid: str) -> None:
@@ -3098,8 +3098,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Compress-only HiCache: SWA is never offloaded, so a host-restored
         # prefix carries no SWA at all.
         unified_compress_only_hicache = (
-            self.cache_controller is not None
-            and not self.tree_core.has_swa_host_pool
+            self.cache_controller is not None and not self.tree_core.has_swa_host_pool
         )
         # unified_kv layout: SWA lives in a per-request ring keyed by
         # (state_slot, pos), so another request's slots are not reusable.

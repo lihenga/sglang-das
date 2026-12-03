@@ -1,10 +1,14 @@
 """Session-start RPCs overlap only when their keys and RIDs are disjoint."""
+
 import threading
 import types
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
-from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import MooncakeDirectLinker
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MooncakeDirectLinker,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -28,7 +32,9 @@ def linker(start):
         _tag_keys=lambda keys: keys,
         store=types.SimpleNamespace(
             batch_get_session_start_with_sources=MagicMock(side_effect=start),
-            batch_get_session_refresh=MagicMock(side_effect=lambda keys: [0] * len(keys)),
+            batch_get_session_refresh=MagicMock(
+                side_effect=lambda keys: [0] * len(keys)
+            ),
             batch_get_session_end=MagicMock(return_value=0),
         ),
     )
@@ -42,9 +48,11 @@ def prepare(obj, rid, *keys):
 class TestConcurrentSessionStart(CustomTestCase):
     def test_disjoint_starts_overlap_inside_native_rpc(self):
         both = threading.Barrier(2)
+
         def start(keys):
             both.wait(timeout=5)
             return [0] * len(keys), ["memory"] * len(keys)
+
         obj = linker(start)
         with ThreadPoolExecutor(2) as pool:
             a = pool.submit(prepare, obj, "a", "k0")
@@ -57,6 +65,7 @@ class TestConcurrentSessionStart(CustomTestCase):
     def blocked(self, first_result=None):
         entered, release = threading.Event(), threading.Event()
         calls = []
+
         def start(keys):
             calls.append(list(keys))
             if len(calls) == 1:
@@ -66,6 +75,7 @@ class TestConcurrentSessionStart(CustomTestCase):
                 if first_result is not None:
                     return first_result, ["memory"] * len(keys)
             return [0] * len(keys), ["memory"] * len(keys)
+
         return linker(start), entered, release, calls
 
     def test_shared_key_waits_and_is_not_started_twice(self):
@@ -133,3 +143,7 @@ class TestConcurrentSessionStart(CustomTestCase):
         self.assertEqual(obj.prepared_load_sessions, {})
         self.assertEqual(obj.session_starting, {})
         self.assertEqual(obj.host_prefetch_entries, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

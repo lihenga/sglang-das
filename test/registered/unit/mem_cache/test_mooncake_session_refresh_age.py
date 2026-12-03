@@ -264,7 +264,9 @@ class TestSessionRefreshAge(CustomTestCase):
         with mock.patch.object(mooncake_direct_linker.time, "monotonic", clock):
             with linker.session_lock:
                 admission = threading.Thread(
-                    target=lambda: result.update(ok=linker.revalidate_host_prefetch("rid"))
+                    target=lambda: result.update(
+                        ok=linker.revalidate_host_prefetch("rid")
+                    )
                 )
                 admission.start()
                 self.assertTrue(linker.session_lock.contended.wait(5))
@@ -381,9 +383,7 @@ class TestSharedSessionPreparation(CustomTestCase):
         linker.storage.store.batch_get_session_end.assert_not_called()
         self.assertTrue(_revalidate(linker, clock))
         linker._abort_prepared_load_now("s")
-        linker.storage.store.batch_get_session_end.assert_called_once_with(
-            ["k0", "k1"]
-        )
+        linker.storage.store.batch_get_session_end.assert_called_once_with(["k0", "k1"])
 
     def test_mixed_batch_refreshes_all_reused_keys_only(self):
         linker = _linker()
@@ -414,7 +414,9 @@ class TestSharedSessionPreparation(CustomTestCase):
                 self.assertEqual(linker.session_refcounts, {"k0": 1, "k1": 1})
                 self.assertEqual(linker.session_lease_base, {})
                 store.batch_get_session_end.assert_not_called()
-                self.assertEqual(store.batch_get_session_start_with_sources.call_count, 1)
+                self.assertEqual(
+                    store.batch_get_session_start_with_sources.call_count, 1
+                )
                 self.assertFalse(_revalidate(linker, _Clock()))
 
     def test_ordinary_revalidation_exception_fails_closed(self):
@@ -423,7 +425,9 @@ class TestSharedSessionPreparation(CustomTestCase):
         linker.pool_group = types.SimpleNamespace(
             resolve_transfers=lambda *a, **k: [transfer]
         )
-        linker.storage._batch_exist = MagicMock(side_effect=RuntimeError("master failed"))
+        linker.storage._batch_exist = MagicMock(
+            side_effect=RuntimeError("master failed")
+        )
         self.assertFalse(linker.revalidate_load([transfer]))
 
 

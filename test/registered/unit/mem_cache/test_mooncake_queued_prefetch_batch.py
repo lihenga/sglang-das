@@ -1,5 +1,6 @@
 """Queued prefetches share a native submission, retaining request lifetimes."""
 
+import ctypes
 import threading
 import types
 import unittest
@@ -16,6 +17,9 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer  # noqa:
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (  # noqa: E402
     MooncakeDirectLinker,
 )
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (  # noqa: E402
+    UnifiedCacheLinkerWrapper,
+)
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -29,13 +33,31 @@ class NativeStore:
         self.release.set()
         self.failed_key = None
         self.raise_read = False
+        self.codes = {}
+        self.sessions = set()
+        self.buffers = {}
+        self.starts = []
+        self.refreshed = []
+        self.refresh_code = 0
+        self.demand_reads = []
 
     def batch_get_session_start_with_sources(self, keys):
+        self.starts.append(list(keys))
+        self.sessions.update(keys)
         return [0] * len(keys), ["dfs"] * len(keys)
+
+    def prefetch_results(self, keys):
+        results = [
+            self.codes.get(key, -1 if key == self.failed_key else 0) for key in keys
+        ]
+        for key, code in zip(keys, results):
+            if code == 0:
+                self.buffers[key] = key.encode()[:4].ljust(4, b"_")
+        return results
 
     def batch_get_session_prefetch(self, keys):
         self.submissions.append([list(keys)])
-        return [0] * len(keys)
+        return self.prefetch_results(keys)
 
     def batch_get_session_prefetch_batch(self, requests):
         self.submissions.append([list(keys) for keys in requests])
@@ -43,15 +65,30 @@ class NativeStore:
         assert self.release.wait(timeout=5)
         if self.raise_read:
             raise RuntimeError("injected read failure")
-        return [
-            [-1 if key == self.failed_key else 0 for key in keys] for keys in requests
-        ]
+        return [self.prefetch_results(keys) for keys in requests]
 
     def batch_get_session_end(self, keys):
         self.ended.extend(keys)
+        self.sessions.difference_update(keys)
+        for key in keys:
+            self.buffers.pop(key, None)
 
     def batch_get_session_refresh(self, keys):
-        return [0] * len(keys)
+        self.refreshed.append(list(keys))
+        return [self.refresh_code] * len(keys)
+
+    def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
+        transferred = []
+        for key, targets, lengths, starts in zip(keys, ptrs, sizes, offsets):
+            assert key in self.sessions
+            data = self.buffers.get(key)
+            if data is None:
+                self.demand_reads.append(key)
+                data = key.encode()[:4].ljust(4, b"_")
+            for target, length, start in zip(targets, lengths, starts):
+                ctypes.memmove(target, data[start : start + length], length)
+            transferred.append(sum(lengths))
+        return transferred
 
 
 def make_linker(native):
@@ -147,6 +184,164 @@ class TestMooncakeQueuedPrefetchBatch(CustomTestCase):
         self.assertEqual(self.linker.get_host_prefetch_status("b"), "failed")
         self.assertEqual(self.native.ended, ["bad"])
         self.assertEqual(self.linker.session_refcounts, {"good": 1})
+
+    def test_capacity_fallback_loads_without_restarting_or_rereading_cached_keys(self):
+        """A failed arena must not discard the valid session or completed reads."""
+        for batching in (False, True):
+            for page_wise in (False, True):
+                with self.subTest(batching=batching, page_wise=page_wise):
+                    self.native = NativeStore()
+                    self.native.codes["miss"] = -200
+                    self.linker = make_linker(self.native)
+                    with envs.SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING.override(
+                        batching
+                    ):
+                        self.submit("r", ["good", "miss"])
+                        self.start_and_finish()
+                    self.assertEqual(
+                        self.linker.get_host_prefetch_status("r"), "metadata_ready"
+                    )
+                    self.assertEqual(self.native.ended, [])
+                    self.assertTrue(self.linker.revalidate_host_prefetch("r"))
+                    # A fresh private session still needs a native admission check.
+                    self.assertEqual(self.native.refreshed, [["good", "miss"]])
+                    self.assertTrue(self.linker.claim_ready_host_prefetch("r"))
+                    outputs = [ctypes.create_string_buffer(4) for _ in range(2)]
+                    self.linker.tp_rank = 0
+                    self.linker.num_layers = 1
+                    self.linker.enable_page_wise_load = page_wise
+                    self.linker.page_wise_load_threshold = 1
+                    completed, errors = [], []
+                    self.linker.layer_done_counter = types.SimpleNamespace(
+                        complete=lambda index, layer: completed.append(layer),
+                        fail=lambda index, error: errors.append(error),
+                    )
+                    self.linker.pools = {
+                        PoolName.KV: types.SimpleNamespace(
+                            prepare_locations=lambda indices: indices,
+                            get_prepared_layer_range_meta=lambda locations, layer: (
+                                [[ctypes.addressof(outputs[i])] for i in locations],
+                                [[4] for _ in locations],
+                                [[0] for _ in locations],
+                            ),
+                        )
+                    }
+                    transfer = PoolTransfer(
+                        name=PoolName.KV, keys=["good", "miss"], host_indices=[0, 1]
+                    )
+                    self.assertTrue(
+                        self.linker.load_layer_wise(0, [[transfer]], request_ids=["r"])
+                    )
+                    self.assertEqual(
+                        [output.raw for output in outputs], [b"good", b"miss"]
+                    )
+                    self.assertEqual(self.native.starts, [["good", "miss"]])
+                    self.assertEqual(self.native.demand_reads, ["miss"])
+                    self.assertEqual(completed, [0])
+                    self.assertEqual(errors, [])
+                    self.assertFalse(self.native.sessions)
+                    self.assertFalse(self.native.buffers)
+                    self.assertFalse(self.linker.prepared_load_sessions)
+                    self.assertFalse(self.linker.session_refcounts)
+
+    def test_capacity_only_failure_is_retained_but_other_errors_are_not(self):
+        for code in (-200, -1608, -1607, -70705, -1):
+            with self.subTest(code=code):
+                self.native = NativeStore()
+                self.native.codes["bad"] = code
+                self.linker = make_linker(self.native)
+                self.submit("r", ["bad"])
+                self.start_and_finish()
+                retained = code == -200
+                self.assertEqual(
+                    self.linker.get_host_prefetch_status("r"),
+                    "metadata_ready" if retained else "failed",
+                )
+                self.assertEqual(self.native.sessions, {"bad"} if retained else set())
+                self.linker.cancel_host_prefetch("r")
+                self.assertEqual(self.native.ended, ["bad"])
+
+    def test_mixed_capacity_and_read_error_does_not_retain_session(self):
+        self.native.codes = {"full": -200, "bad": -1607}
+        self.submit("r", ["good", "full", "bad"])
+        self.start_and_finish()
+        self.assertEqual(self.linker.get_host_prefetch_status("r"), "failed")
+        self.assertFalse(self.native.sessions)
+        self.assertFalse(self.native.buffers)
+
+    def test_capacity_fallback_counts_against_limit_and_shared_keys_release_once(self):
+        self.linker.host_prefetch_limit = 2
+        self.native.codes["full"] = -200
+        self.submit("a", ["shared", "full"])
+        self.submit("b", ["shared", "full"])
+        self.start_and_finish()
+        self.assertEqual(self.linker.get_host_prefetch_status("a"), "metadata_ready")
+        self.assertEqual(self.linker.get_host_prefetch_status("b"), "metadata_ready")
+        wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+        wrapper._waiting_queue_prefetch_enabled = True
+        wrapper.pending_host_prefetch_submissions = {}
+        wrapper.host_prefetch_hits = {"a": object(), "b": object()}
+        wrapper.cache_linker = self.linker
+        self.assertEqual(
+            wrapper.get_host_prefetch_admission_state("a"), "metadata_ready"
+        )
+        self.assertFalse(
+            self.linker.submit_host_prefetch(
+                "c", [PoolTransfer(name=PoolName.KV, keys=["c"])]
+            )
+        )
+        self.linker.cancel_host_prefetch("a")
+        self.assertEqual(self.native.ended, [])
+        self.assertEqual(self.native.sessions, {"shared", "full"})
+        self.assertTrue(self.linker.claim_ready_host_prefetch("b"))
+        self.linker.abort_prepared_load("b")
+        self.linker.cancel_host_prefetch("b")
+        self.assertCountEqual(self.native.ended, ["shared", "full"])
+        self.assertFalse(self.native.sessions)
+        self.assertFalse(self.native.buffers)
+
+    def test_capacity_session_refresh_failure_rejects_and_can_be_cleaned(self):
+        self.native.codes["full"] = -200
+        self.submit("r", ["full"])
+        self.start_and_finish()
+        self.native.refresh_code = -1
+        self.assertFalse(self.linker.revalidate_host_prefetch("r"))
+        self.assertEqual(self.native.refreshed, [["full"]])
+        self.linker.cancel_host_prefetch("r")
+        self.assertFalse(self.native.sessions)
+
+    def test_malformed_batch_response_is_not_a_capacity_fallback(self):
+        for response in ([[-200]], [[-200, -200], [0]], [[-200], [-200], [0]]):
+            with self.subTest(response=response):
+                self.native = NativeStore()
+                self.native.batch_get_session_prefetch_batch = lambda requests: response
+                self.linker = make_linker(self.native)
+                self.submit("a", ["a"])
+                self.submit("b", ["b"])
+                self.start_and_finish()
+                self.assertEqual(self.linker.get_host_prefetch_status("a"), "failed")
+                self.assertFalse(self.native.sessions & {"a"})
+                self.linker.cancel_host_prefetch("a")
+                self.linker.cancel_host_prefetch("b")
+
+    def test_capacity_cancel_during_read_waits_for_native_completion(self):
+        self.native.codes["full"] = -200
+        self.native.release.clear()
+        self.submit("r", ["full"])
+        self.worker = threading.Thread(
+            target=self.linker.host_prefetch_thread_func, daemon=True
+        )
+        self.worker.start()
+        self.assertTrue(self.native.reading.wait(timeout=5))
+        self.linker.cancel_host_prefetch("r")
+        self.assertEqual(self.native.sessions, {"full"})
+        self.assertEqual(self.native.ended, [])
+        self.linker.host_prefetch_queue.put(None)
+        self.native.release.set()
+        self.worker.join(timeout=10)
+        self.assertFalse(self.worker.is_alive())
+        self.assertIsNone(self.linker.get_host_prefetch_status("r"))
+        self.assertEqual(self.native.ended, ["full"])
 
     def test_cancel_during_read_keeps_session_until_batch_returns(self):
         self.native.release.clear()

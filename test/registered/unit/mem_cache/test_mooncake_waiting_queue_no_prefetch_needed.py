@@ -10,9 +10,17 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import MooncakeDirectLinker
-from sglang.srt.mem_cache.unified_cache.components import ExternalLinkerLoadPhase, LinkerTransferPhase
-from sglang.srt.mem_cache.unified_cache.unified_cache_linker import ExternalCacheHitMarker, UnifiedCacheLinkerWrapper
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MooncakeDirectLinker,
+)
+from sglang.srt.mem_cache.unified_cache.components import (
+    ExternalLinkerLoadPhase,
+    LinkerTransferPhase,
+)
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    ExternalCacheHitMarker,
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,26 +39,36 @@ def _linker(exist=None, error=None):
     linker.session_lease_base = {}
     linker.session_refresh_age_s = 0
     linker._abort_prepared_load_now = MagicMock()
+
     def refresh(keys):
         if error is not None:
             raise error
         return [0 if exist is None or exist.get(key, 0) else -1 for key in keys]
+
     linker.storage = types.SimpleNamespace(
         _batch_exist=MagicMock(side_effect=AssertionError("redundant existence query")),
-        store=types.SimpleNamespace(batch_get_session_refresh=MagicMock(side_effect=refresh)),
+        store=types.SimpleNamespace(
+            batch_get_session_refresh=MagicMock(side_effect=refresh)
+        ),
     )
     linker._log_host_prefetch_metric = MagicMock()
     return linker
 
 
 def _finish_no_prefetch(linker, rid="rid", keys=("k0", "k1")):
-    entry = {"state": "preparing", "session_rid": "session", "queued_at": time.monotonic()}
+    entry = {
+        "state": "preparing",
+        "session_rid": "session",
+        "queued_at": time.monotonic(),
+    }
     linker.host_prefetch_entries[rid] = entry
     linker.prepared_load_sessions["session"] = list(keys)
     linker.session_refcounts.update({key: 1 for key in keys})
     linker.session_sources.update({key: "memory" for key in keys})
     linker.session_lease_base.update({key: time.monotonic() for key in keys})
-    linker._finish_host_prefetch(rid, entry, "session", "no_prefetch_needed", keys=list(keys))
+    linker._finish_host_prefetch(
+        rid, entry, "session", "no_prefetch_needed", keys=list(keys)
+    )
     return entry
 
 
@@ -69,7 +87,9 @@ class TestNoPrefetchNeededRevalidation(CustomTestCase):
         linker = _linker()
         _finish_no_prefetch(linker)
         self.assertTrue(linker.revalidate_no_prefetch_needed("rid"))
-        linker.storage.store.batch_get_session_refresh.assert_called_once_with(["k0", "k1"])
+        linker.storage.store.batch_get_session_refresh.assert_called_once_with(
+            ["k0", "k1"]
+        )
         linker.storage._batch_exist.assert_not_called()
 
     def test_invalid_lease_rejects_admission(self):
@@ -97,7 +117,9 @@ class TestNoPrefetchNeededRevalidation(CustomTestCase):
         linker.session_lease_base = {key: 100.0 for key in ("k0", "k1")}
         with patch("time.monotonic", return_value=104.9):
             self.assertTrue(linker.revalidate_no_prefetch_needed("rid"))
-        linker.storage.store.batch_get_session_refresh.assert_called_once_with(["k0", "k1"])
+        linker.storage.store.batch_get_session_refresh.assert_called_once_with(
+            ["k0", "k1"]
+        )
         self.assertEqual(linker.session_lease_base, {"k0": 104.9, "k1": 104.9})
 
     def test_shared_lease_still_refreshes(self):
@@ -113,7 +135,11 @@ class TestNoPrefetchNeededRevalidation(CustomTestCase):
         _finish_no_prefetch(linker)
         linker.host_prefetch_limit = 1
         linker.host_prefetch_queue = Queue()
-        self.assertFalse(linker.submit_host_prefetch("other", [PoolTransfer(name=PoolName.KV, keys=["k2"])]))
+        self.assertFalse(
+            linker.submit_host_prefetch(
+                "other", [PoolTransfer(name=PoolName.KV, keys=["k2"])]
+            )
+        )
         self.assertTrue(linker.host_prefetch_queue.empty())
 
     def test_cancelled_ready_session_is_released(self):

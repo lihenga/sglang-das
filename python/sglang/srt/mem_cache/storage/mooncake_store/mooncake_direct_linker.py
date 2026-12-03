@@ -51,6 +51,18 @@ _READ_PLAN_RC_PATTERN = re.compile(r"(?:^|\s)rc=(-?\d+)(?=\s|$)")
 device_module = get_device_module()
 
 
+def _host_prefetch_outcome(results: list[int], expected: int) -> str:
+    if len(results) != expected:
+        return "failed"
+    if all(result == 0 for result in results):
+        return "dfs_prefetched"
+    # Native prefetch returns NO_AVAILABLE_HANDLE (-200) when its arena cannot
+    # be allocated. This leaves the prepared session usable for on-demand reads.
+    if all(result in {0, -200} for result in results):
+        return "metadata_ready"
+    return "failed"
+
+
 def _get_mooncake_storage_metrics_dp_rank(server_args, params) -> int:
     if getattr(server_args, "enable_dp_attention", False):
         from sglang.srt.layers.dp_attention import get_attention_dp_rank
@@ -833,7 +845,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                             else:
                                 new_keys.append(key)
                         event = threading.Event()
-                        owned_tokens = [("rid", rid)] + [("key", key) for key in new_keys]
+                        owned_tokens = [("rid", rid)] + [
+                            ("key", key) for key in new_keys
+                        ]
                         for token in owned_tokens:
                             starting[token] = event
                     break
@@ -844,7 +858,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             lease_base = time.monotonic() if self.host_prefetch_enabled else 0.0
             try:
                 if new_keys and self.host_prefetch_enabled:
-                    results, sources = self.storage.store.batch_get_session_start_with_sources(new_keys)
+                    results, sources = (
+                        self.storage.store.batch_get_session_start_with_sources(
+                            new_keys
+                        )
+                    )
                     results, sources = list(results), list(sources)
                 elif new_keys:
                     results = list(self.storage.store.batch_get_session_start(new_keys))
@@ -852,7 +870,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 else:
                     results, sources = [], []
             except BaseException:
-                logger.warning("Mooncake get session start raised for rid=%s", rid, exc_info=True)
+                logger.warning(
+                    "Mooncake get session start raised for rid=%s", rid, exc_info=True
+                )
                 results, sources = [], []
             with self.session_lock:
                 failed = len(results) != len(new_keys) or any(
@@ -937,6 +957,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     "preparing",
                     "reading",
                     "dfs_prefetched",
+                    "metadata_ready",
                     "no_prefetch_needed",
                     "claimed",
                     "loading",
@@ -978,17 +999,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             entry = self.host_prefetch_entries.get(rid)
             if (
                 entry is None
-                or entry.get("state") not in {"dfs_prefetched", "no_prefetch_needed"}
+                or entry.get("state")
+                not in {"dfs_prefetched", "no_prefetch_needed", "metadata_ready"}
                 or entry.get("cancelled")
             ):
                 return False
             session_rid = str(entry["session_rid"])
-            memory_ready = entry.get("state") == "no_prefetch_needed"
+            needs_refresh = entry.get("state") != "dfs_prefetched"
         with self.session_lock:
             keys = list(self.prepared_load_sessions.get(session_rid, ()))
-        # A memory session must start its load with a fresh lease, as it did
-        # before retaining it across the waiting queue.
-        return self._refresh_session_keys(keys, force=memory_ready)
+        # Without complete prefetched data, admission must validate the current
+        # replicas even when the retained session is young.
+        return self._refresh_session_keys(keys, force=needs_refresh)
 
     def revalidate_no_prefetch_needed(self, rid: str) -> bool:
         """Validate the retained memory session before transferring ownership."""
@@ -1002,7 +1024,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         with self.session_lock, self.host_prefetch_lock:
             entry = self.host_prefetch_entries.get(rid)
             if entry is None or entry.get("state") not in {
-                "dfs_prefetched", "no_prefetch_needed"
+                "dfs_prefetched",
+                "no_prefetch_needed",
+                "metadata_ready",
             }:
                 return False
             session_rid = str(entry["session_rid"])
@@ -1114,21 +1138,19 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     results = list(
                         self.storage.store.batch_get_session_prefetch(dfs_keys)
                     )
-                    success = len(results) == len(dfs_keys) and all(
-                        result == 0 for result in results
-                    )
+                    outcome = _host_prefetch_outcome(results, len(dfs_keys))
                 except BaseException:
                     logger.warning(
                         "Mooncake waiting-queue DFS prefetch failed for rid=%s",
                         rid,
                         exc_info=True,
                     )
-                    success = False
+                    outcome = "failed"
                 self._finish_host_prefetch(
                     rid,
                     entry,
                     session_rid,
-                    "dfs_prefetched" if success else "failed",
+                    outcome,
                 )
             finally:
                 self.host_prefetch_queue.task_done()
@@ -1237,16 +1259,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     batch_results = []
                 for index, (rid, entry, session_rid, dfs_keys) in enumerate(reading):
                     results = batch_results[index] if index < len(batch_results) else []
-                    success = (
-                        len(batch_results) == len(reading)
-                        and len(results) == len(dfs_keys)
-                        and all(result == 0 for result in results)
+                    outcome = (
+                        _host_prefetch_outcome(results, len(dfs_keys))
+                        if len(batch_results) == len(reading)
+                        else "failed"
                     )
                     self._finish_host_prefetch(
                         rid,
                         entry,
                         session_rid,
-                        "dfs_prefetched" if success else "failed",
+                        outcome,
                     )
             finally:
                 for _ in tasks:
@@ -1269,18 +1291,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
             if (
                 current is entry
-                and outcome in {"dfs_prefetched", "no_prefetch_needed"}
+                and outcome
+                in {"dfs_prefetched", "no_prefetch_needed", "metadata_ready"}
                 and not cancelled
             ):
                 current["state"] = outcome
                 if outcome == "dfs_prefetched":
                     current["ready_at"] = time.monotonic()
-                # Memory hits retain metadata only; no DFS buffer was allocated.
+                # Capacity fallback retains the session and any completed reads;
+                # the normal range-read path fetches only the missing objects.
                 keep_session = True
             if current is entry:
                 if cancelled:
                     self.host_prefetch_entries.pop(rid, None)
-                elif outcome not in {"dfs_prefetched", "no_prefetch_needed"}:
+                elif outcome not in {
+                    "dfs_prefetched",
+                    "no_prefetch_needed",
+                    "metadata_ready",
+                }:
                     current["state"] = "failed"
         if current is entry:
             self._log_host_prefetch_metric(

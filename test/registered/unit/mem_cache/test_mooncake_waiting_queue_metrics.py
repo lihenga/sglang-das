@@ -22,14 +22,17 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 class TestWaitingQueuePrefetchMetrics(CustomTestCase):
     def setUp(self):
         self.registry = CollectorRegistry()
-        with patch.object(
-            StorageMetricsCollector,
-            "_counter_cls",
-            partial(Counter, registry=self.registry),
-        ), patch.object(
-            StorageMetricsCollector,
-            "_histogram_cls",
-            partial(Histogram, registry=self.registry),
+        with (
+            patch.object(
+                StorageMetricsCollector,
+                "_counter_cls",
+                partial(Counter, registry=self.registry),
+            ),
+            patch.object(
+                StorageMetricsCollector,
+                "_histogram_cls",
+                partial(Histogram, registry=self.registry),
+            ),
         ):
             collector = StorageMetricsCollector(labels={"tp_rank": "0"})
         self.linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
@@ -95,6 +98,7 @@ class TestWaitingQueuePrefetchMetrics(CustomTestCase):
         for outcome, cancelled, expected in [
             ("failed", False, "failed"),
             ("no_prefetch_needed", False, "no_prefetch_needed"),
+            ("metadata_ready", False, "metadata_ready"),
             ("dfs_prefetched", True, "cancelled"),
         ]:
             with self.subTest(outcome=outcome, cancelled=cancelled):
@@ -106,6 +110,21 @@ class TestWaitingQueuePrefetchMetrics(CustomTestCase):
                     self.sample("duration_seconds_count", result=expected), 1
                 )
         self.assertIsNone(self.sample("events_total", event="claimed"))
+
+    def test_capacity_fallback_does_not_report_data_ready_lead_time(self):
+        self.linker.submit_host_prefetch("rid", self.transfers)
+        entry = self.linker.host_prefetch_entries["rid"]
+        self.linker.prepared_load_sessions[entry["session_rid"]] = ["key"]
+        self.finish("metadata_ready")
+        self.assertTrue(self.linker.claim_ready_host_prefetch("rid"))
+        self.assertEqual(
+            self.sample("duration_seconds_count", result="metadata_ready"), 1
+        )
+        self.assertIsNone(
+            self.sample("duration_seconds_count", result="dfs_prefetched")
+        )
+        self.assertIsNone(self.sample("ready_lead_seconds_count"))
+        self.linker.abort_prepared_load("rid")
 
     def test_ready_cancellation_and_disabled_switch(self):
         self.linker.submit_host_prefetch("rid", self.transfers)

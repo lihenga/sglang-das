@@ -109,6 +109,7 @@ def _prefetch_backend(other_holder, claim="ok"):
     linker.prepared_load_sessions = {SESSION: ["k0"]}
     linker.session_refcounts = {"k0": 2 if other_holder else 1}
     linker.session_sources = {"k0": "dfs"}
+    linker.session_refresh_age_s = 0
     if other_holder:
         linker.prepared_load_sessions["other"] = ["k0"]
     if claim == "fail":
@@ -121,15 +122,20 @@ def _prefetch_backend(other_holder, claim="ok"):
 
         linker.claim_ready_host_prefetch = raising_claim
     ended = []
-    linker.pool_group = types.SimpleNamespace(resolve_transfers=lambda transfers, **_: transfers)
+    linker.pool_group = types.SimpleNamespace(
+        resolve_transfers=lambda transfers, **_: transfers
+    )
     linker.storage = types.SimpleNamespace(
         _get_hybrid_page_component_keys=lambda keys, transfer: (["k0"], None),
         _tag_keys=lambda keys: keys,
         store=types.SimpleNamespace(
-            batch_get_session_start_with_sources=lambda keys: ([0] * len(keys), ["dfs"] * len(keys)),
+            batch_get_session_start_with_sources=lambda keys: (
+                [0] * len(keys),
+                ["dfs"] * len(keys),
+            ),
             batch_get_session_refresh=lambda keys: [0] * len(keys),
             batch_get_session_end=lambda keys: ended.append(list(keys)),
-        )
+        ),
     )
     return linker, ended
 
@@ -152,13 +158,18 @@ def _no_prefetch_needed_backend():
     linker.session_refcounts = {"k0": 1}
     linker.session_sources = {"k0": "memory"}
     ended = []
-    linker.pool_group = types.SimpleNamespace(resolve_transfers=lambda transfers, **_: transfers)
+    linker.pool_group = types.SimpleNamespace(
+        resolve_transfers=lambda transfers, **_: transfers
+    )
     linker.storage = types.SimpleNamespace(
         _get_hybrid_page_component_keys=lambda keys, transfer: (["k0"], None),
         _tag_keys=lambda keys: keys,
         _batch_exist=lambda keys: [1] * len(keys),
         store=types.SimpleNamespace(
-            batch_get_session_start_with_sources=lambda keys: ([0] * len(keys), ["memory"] * len(keys)),
+            batch_get_session_start_with_sources=lambda keys: (
+                [0] * len(keys),
+                ["memory"] * len(keys),
+            ),
             batch_get_session_refresh=lambda keys: [0] * len(keys),
             batch_get_session_end=lambda keys: ended.append(list(keys)),
         ),
@@ -217,6 +228,13 @@ SCENARIOS = {
     "prefetch_unready_one_rank": ("prefetch", {}, False, {}),
     "prefetch_invalid_one_rank": ("prefetch", {}, False, {}),
     "mixed_invalid_memory_one_rank": ("mixed", {}, False, {}),
+    "capacity_all_built": ("capacity", {}, False, {}),
+    "all_capacity_all_built": ("all_capacity", {}, False, {}),
+    "capacity_build_fails": ("capacity", {2: (0, "none")}, False, {}),
+    "capacity_fails_with_other_holder": ("capacity", {2: (0, "none")}, True, {}),
+    "capacity_claim_fails": ("capacity", {}, False, {2: "fail"}),
+    "capacity_claim_raises": ("capacity", {}, False, {2: "raise"}),
+    "capacity_invalid_one_rank": ("capacity", {}, False, {}),
     "disabled_layer_split_none": (
         "disabled_layer_split",
         {3: (1, "none")},
@@ -293,7 +311,12 @@ def _rank(rank, world_size, port, results):
         for name, (path, failures, other_holder, claims) in SCENARIOS.items():
             prefetch_enabled = not path.startswith("disabled_")
             has_layer_split_revalidation = path != "disabled_no_layer_split"
-            has_prefetched_hit = path in ("prefetch", "mixed")
+            has_prefetched_hit = path in (
+                "prefetch",
+                "mixed",
+                "capacity",
+                "all_capacity",
+            )
             # One allocator pair for all repeats: a leak accumulates.
             components = [FakeComponent(PoolName.KV), FakeComponent(PoolName.SWA)]
             if rank in failures:
@@ -316,25 +339,33 @@ def _rank(rank, world_size, port, results):
                     # existing cases stop here to model a stale-key miss.
                     return not prefetch_enabled
 
-                no_prefetch = path == "mixed" and rank in NO_PREFETCH_NEEDED_RANKS
+                no_prefetch = (
+                    path == "mixed" and rank in NO_PREFETCH_NEEDED_RANKS
+                ) or (path == "capacity" and rank == 3)
                 if no_prefetch:
                     backend, ended = _no_prefetch_needed_backend()
                 elif has_prefetched_hit:
                     backend, ended = _prefetch_backend(other_holder, claim)
+                    if path == "all_capacity" or (path == "capacity" and rank == 2):
+                        backend.host_prefetch_entries["r"]["state"] = "metadata_ready"
                 else:
                     backend, ended = MagicMock(), None
                 if rank == 2:
                     if name == "prefetch_unready_one_rank":
                         backend.host_prefetch_entries["r"]["state"] = "reading"
                     elif name in {
-                        "prefetch_invalid_one_rank", "mixed_invalid_memory_one_rank"
+                        "prefetch_invalid_one_rank",
+                        "mixed_invalid_memory_one_rank",
+                        "capacity_invalid_one_rank",
                     }:
-                        backend.storage.store.batch_get_session_refresh = (
-                            lambda keys: [-1] * len(keys)
-                        )
+                        backend.storage.store.batch_get_session_refresh = lambda keys: [
+                            -1
+                        ] * len(keys)
                 if path.startswith("normal_session") and rank == 2:
                     if path.endswith("raise"):
-                        backend.prepare_load.side_effect = RuntimeError("refresh failed")
+                        backend.prepare_load.side_effect = RuntimeError(
+                            "refresh failed"
+                        )
                     else:
                         backend.prepare_load.return_value = False
                 backend.revalidate_load = revalidate_load
@@ -462,6 +493,13 @@ class TestConstructionConsensus(CustomTestCase):
             "prefetch_unready_one_rank": ("prepare", [1, 1], 0, None, 2, None),
             "prefetch_invalid_one_rank": ("prepare", [1, 1], 0, None, 2, None),
             "mixed_invalid_memory_one_rank": ("prepare", [1, 1], 0, None, 2, None),
+            "capacity_all_built": ("prepare", [1, 1], 0, None, 2, 2),
+            "all_capacity_all_built": ("prepare", [1, 1], 0, None, 2, 2),
+            "capacity_build_fails": miss_prefetch,
+            "capacity_fails_with_other_holder": miss_prefetch,
+            "capacity_claim_fails": ("miss", [0, 0], 0, True, 3, 2),
+            "capacity_claim_raises": miss_prefetch,
+            "capacity_invalid_one_rank": ("prepare", [1, 1], 0, None, 2, None),
             # Two reductions, built once, straight on to PREPARE.
             "prefetch_all_built": ("prepare", [1, 1], 0, None, 2, 2),
             # Preparation already established a lease; skip the existence RPC.
@@ -472,9 +510,12 @@ class TestConstructionConsensus(CustomTestCase):
             "disabled_no_layer_split_none": ("miss", [0, 0], 0, None, 2, None),
             "disabled_all_built": ("prepare", [1, 1], 1, None, 2, None),
         }
+
         # The rank whose build or claim raised re-raises after the same
         # agreement and cleanup; nobody retries the normal path.
-        raised_prefetch = lambda message: (f"raised:{message}", [0, 0], 0, True, 2, 2)
+        def raised_prefetch(message):
+            return (f"raised:{message}", [0, 0], 0, True, 2, 2)
+
         overrides = {
             ("normal_first_component_raises", 1): (
                 "raised:build failed",
@@ -496,6 +537,7 @@ class TestConstructionConsensus(CustomTestCase):
             ("prefetch_claim_raises_one_rank", 2): raised_prefetch("claim failed"),
             ("prefetch_component_assert", 1): raised_prefetch("tree invariant broken"),
             ("mixed_claim_raises_one_rank", 1): raised_prefetch("claim failed"),
+            ("capacity_claim_raises", 2): raised_prefetch("claim failed"),
             ("mixed_build_raises_on_no_prefetch_rank", 3): raised_prefetch(
                 "build failed"
             ),
