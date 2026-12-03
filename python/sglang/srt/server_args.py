@@ -2982,6 +2982,11 @@ class ServerArgs:
         "for waiting-queue prefetch. Capped by the request limit.",
         NS("memory"),
     ] = 2
+    disable_mooncake_dfs_mount_check: A[
+        bool,
+        "Disable POSIX Mooncake DFS mount inspection (enabled by default for Mooncake POSIX storage outside Ray).",
+        NS("memory"),
+    ] = False
     # -------------------------------------------------------------------------
     # Hierarchical sparse attention
     # -------------------------------------------------------------------------

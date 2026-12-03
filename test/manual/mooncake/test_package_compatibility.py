@@ -7,6 +7,7 @@ The fake APIs follow the specified community, HYGON L3, and L4 signatures.
 import __future__
 
 import ast
+import builtins
 import importlib.util
 import logging
 import os
@@ -169,11 +170,26 @@ class TestPackageCompatibility(unittest.TestCase):
                         model_name="test-model",
                         should_split_heads=False,
                     )
-                    with patch.dict(
-                        os.environ,
-                        {
-                            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend"
-                        },
+                    original_import = builtins.__import__
+
+                    def guarded_import(name, *args, **kwargs):
+                        if name.endswith((".dfs_health", ".dfs_mount_health")):
+                            raise AssertionError("Legacy stores must bypass DFS imports")
+                        return original_import(name, *args, **kwargs)
+
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend",
+                                "MOONCAKE_DFS_FS_ADAPTER": "posix",
+                                # Unsupported packages must bypass mount roots
+                                # and health config without importing SGLang/Torch.
+                                "MOONCAKE_DFS_ROOT_DIR": "relative/dfs",
+                                "SGLANG_MOONCAKE_DFS_HEALTH_PROBE_INTERVAL_S": "invalid",
+                            },
+                        ),
+                        patch("builtins.__import__", side_effect=guarded_import),
                     ):
                         store = store_cls(config, enable_dfs_prefetch=prefetch)
                     store_cls.warmup.assert_called_once_with()

@@ -152,6 +152,7 @@ class SchedulerInitResult:
     wait_for_ready: Callable[[], None] = lambda: None
     block_until_scheduler_exits: Callable[[], None] = lambda: None
     engine_info_bootstrap_server: Optional[Any] = None
+    dfs_mount_service: Optional[Any] = None
 
 
 def init_tokenizer_manager(
@@ -1068,6 +1069,11 @@ class Engine(EngineScoreMixin, EngineBase):
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
         # caller that catches the launch error still has the context it had.
+        from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+            mount_service_environment,
+            start_mount_service,
+        )
+
         context_before_publish = snapshot_context()
         publish(server_args, role="tokenizer")
 
@@ -1115,9 +1121,17 @@ class Engine(EngineScoreMixin, EngineBase):
         launch_kwargs = (
             {"placement_group": placement_group} if placement_group is not None else {}
         )
-        scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-            server_args, port_args, run_scheduler_process_func, **launch_kwargs
-        )
+        dfs_mount_service = start_mount_service(server_args)
+        try:
+            with mount_service_environment(dfs_mount_service):
+                scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
+                    server_args, port_args, run_scheduler_process_func, **launch_kwargs
+                )
+        except BaseException:
+            if dfs_mount_service is not None:
+                dfs_mount_service.close()
+            raise
+        scheduler_init_result.dfs_mount_service = dfs_mount_service
         scheduler_init_result.engine_info_bootstrap_server = (
             engine_info_bootstrap_server
         )
@@ -1241,6 +1255,10 @@ class Engine(EngineScoreMixin, EngineBase):
         its GPU context so the caller can immediately reallocate on the same
         device."""
         try:
+            init_result = getattr(self, "_scheduler_init_result", None)
+            mount_service = getattr(init_result, "dfs_mount_service", None)
+            if mount_service is not None:
+                mount_service.close()
             if (
                 self.tokenizer_manager is not None
                 and self.tokenizer_manager._subprocess_watchdog is not None
