@@ -1973,6 +1973,9 @@ class Scheduler(
             if self.gracefully_exit:
                 break
 
+            if self._forward_ingress_enabled:
+                self._process_deferred_reqs()
+
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
@@ -3292,6 +3295,7 @@ class Scheduler(
         self._ingress_attn_tp_cpu_group = self.attn_tp_cpu_group
         self._ingress_tp_cpu_group = self.tp_cpu_group
         self._forward_launch_executor = None
+        self._forward_launch_future = None
         self._forward_deferred_reqs = []
         self._bg_thread = None
         if self.enable_waiting_queue_dfs_prefetch:
@@ -3403,9 +3407,7 @@ class Scheduler(
             and self.ps.pp_size == 1
         ):
             try:
-                final_poll_timeout_ms = (
-                    envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get()
-                )
+                final_poll_timeout_ms = envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get()
                 final_poll_on = final_poll_timeout_ms > 0
             except Exception:
                 final_poll_on, final_poll_valid = False, False
@@ -4640,14 +4642,23 @@ class Scheduler(
         if overlap:
             self.record_batch_in_overlap(batch)
 
-        try:
-            yield
-        finally:
+        def restore(_future=None):
             if snapshot_v2_full:
                 for name, value in sched_snapshot.items():
                     setattr(batch, name, value)
             else:
                 batch.sampling_info = sched_sampling_info
+
+        try:
+            yield
+        finally:
+            # Ingress failures are fatal and must propagate promptly. The
+            # launch thread can still be using SB: restore only after it exits.
+            future = getattr(self, "_forward_launch_future", None)
+            if future is not None and not future.done():
+                future.add_done_callback(restore)
+            else:
+                restore()
 
     def _forward_with_waiting_queue_ingress(self, batch, **fwd_kwargs):
         if not self._forward_ingress_enabled:
@@ -4655,19 +4666,26 @@ class Scheduler(
 
         # Keep the scheduler as the sole owner of its sockets, requests, and
         # radix tree. Only the model launch moves to another Python thread.
+        # Capture the dependency before ingress can enqueue more schedule work.
+        # Overlap's caller already did this before resolve_forward_inputs.
+        if not self.enable_overlap:
+            self.forward_stream.wait_stream(self.schedule_stream)
+
         def launch_forward():
             if self.device != "cpu":
                 self.device_module.set_device(self.tp_worker.gpu_id)
             with DynamicGradMode(), self.device_module.StreamContext(
                 self.forward_stream
             ):
-                self.forward_stream.wait_stream(self.schedule_stream)
                 return self.model_worker.forward_batch_generation(batch, **fwd_kwargs)
 
         forward_context = contextvars.copy_context()
         future = self._forward_launch_executor.submit(
             forward_context.run, launch_forward
         )
+        self._forward_launch_future = future
+        forward_done = threading.Event()
+        future.add_done_callback(lambda _future: forward_done.set())
         deferred_reqs = []
 
         def can_prepare_now(req):
@@ -4759,12 +4777,16 @@ class Scheduler(
                 if received_generate:
                     self._request_bg_prefetch_epoch()
             if not recv_reqs:
-                time.sleep(0.01)
+                # Wake on host launch completion; do not add a 10 ms tail to
+                # short forwards. Peers still agree before the next receive.
+                forward_done.wait(timeout=0.01)
 
         result = future.result()
+        self._forward_launch_future = None
         # The old non-overlap path put forward and cache updates on one stream.
         # Keep that ordering when the forward runs on its own.
-        self.schedule_stream.wait_stream(self.forward_stream)
+        if not self.enable_overlap:
+            self.schedule_stream.wait_stream(self.forward_stream)
         self._trace_prefill_reqs(
             "forward_deferred_for_replay",
             deferred_reqs,
@@ -4807,6 +4829,14 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
+            # Reuse the existing MLP agreement: local EXTEND/IDLE/DECODE modes
+            # can differ across DP ranks. Pure decode keeps its original path
+            # without an executor, ingress polling or another collective.
+            forward_ingress = self._forward_ingress_enabled and (
+                batch.is_extend_in_batch
+                if self.require_mlp_sync
+                else batch.forward_mode.is_extend()
+            )
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -4843,9 +4873,14 @@ class Scheduler(
                                 )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
+                        if forward_ingress:
+                            batch_result = self._forward_with_waiting_queue_ingress(
+                                batch, **fwd_kwargs
+                            )
+                        else:
+                            batch_result = self.model_worker.forward_batch_generation(
+                                batch, **fwd_kwargs
+                            )
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
@@ -4913,14 +4948,10 @@ class Scheduler(
                 # future_map relay / on_publish).
                 resolve_forward_inputs(batch, self.future_map)
                 with self._forward_isolation(batch, overlap=False):
-                    if self._forward_ingress_enabled:
-                        batch_result = self._forward_with_waiting_queue_ingress(
-                            batch
-                        )
+                    if forward_ingress:
+                        batch_result = self._forward_with_waiting_queue_ingress(batch)
                     else:
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch
-                        )
+                        batch_result = self.model_worker.forward_batch_generation(batch)
                 # The isolation restore reverted the worker's in-forward SB edits;
                 # re-apply what must carry to the next iter.
                 batch.spec_info = batch_result.next_draft_input
@@ -4944,7 +4975,7 @@ class Scheduler(
                     else {}
                 )
                 resolve_forward_inputs(batch, self.future_map)
-                if self._forward_ingress_enabled:
+                if forward_ingress:
                     batch_result = self._forward_with_waiting_queue_ingress(
                         batch, **kwargs
                     )
@@ -5222,9 +5253,14 @@ class Scheduler(
         """
         deferred = self._deferred_linker_rids
         self._deferred_linker_rids = set()
-        failed = set(
-            self.tree_cache.drain_linker_loads() if failed_rids is None else failed_rids
-        ) | deferred
+        failed = (
+            set(
+                self.tree_cache.drain_linker_loads()
+                if failed_rids is None
+                else failed_rids
+            )
+            | deferred
+        )
         # A request that matched the chain while the load was in flight holds
         # its pages too, and issued no load of its own -- so it is in no rid
         # list and has to be found by where it points.

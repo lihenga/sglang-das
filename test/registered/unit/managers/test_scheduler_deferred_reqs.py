@@ -16,6 +16,35 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestSchedulerDeferredRequests(unittest.TestCase):
+    def test_normal_loops_replay_before_receiving(self):
+        class StopLoop(Exception):
+            pass
+
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                scheduler = Scheduler.__new__(Scheduler)
+                scheduler.gracefully_exit = False
+                scheduler._forward_ingress_enabled = True
+                requests = [object(), object()]
+                scheduler._forward_deferred_reqs = requests.copy()
+                events = []
+                scheduler.process_input_requests = lambda reqs: events.append(reqs)
+
+                def receive():
+                    events.append("receive")
+                    raise StopLoop
+
+                scheduler.request_receiver = SimpleNamespace(recv_requests=receive)
+                loop = (
+                    scheduler.event_loop_overlap
+                    if overlap
+                    else scheduler.event_loop_normal
+                )
+                with self.assertRaises(StopLoop):
+                    loop()
+                self.assertEqual(events, [requests, "receive"])
+                self.assertEqual(scheduler._forward_deferred_reqs, [])
+
     def test_deferred_requests_are_replayed_once_in_order_and_cleared(self):
         scheduler = Scheduler.__new__(Scheduler)
         requests = [object(), object()]

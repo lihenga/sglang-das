@@ -52,6 +52,7 @@ def _ingress_scheduler(forward, receiver):
     s._bg_error = None
     s.forward_ct = 0
     s.enable_overlap = False
+    s.server_args = SimpleNamespace(enable_dp_attention=False)
     s.device = "cpu"
     s.device_module = SimpleNamespace(StreamContext=lambda _stream: nullcontext())
     s.forward_stream = SimpleNamespace(wait_stream=lambda _stream: None)
@@ -98,6 +99,64 @@ def _slow_forward(seconds, result="done"):
         return result
 
     return forward
+
+
+class TestForwardIngressRunBatch(CustomTestCase):
+    def test_overlap_receives_and_starts_prefetch_before_forward_returns(self):
+        started, prefetched = threading.Event(), threading.Event()
+        owner = threading.get_ident()
+
+        class ForwardComplete(Exception):
+            pass
+
+        def forward(_batch, **_kwargs):
+            started.set()
+            if not prefetched.wait(timeout=0.3):
+                raise AssertionError("new request was not prefetched during forward")
+            raise ForwardComplete
+
+        class Receiver(_ScriptedReceiver):
+            def recv_requests(self):
+                return super().recv_requests() if started.is_set() else []
+
+        scheduler = _ingress_scheduler(forward, Receiver([FakeRequest("during")]))
+        scheduler.enable_overlap = True
+        scheduler.enable_dp_attention = False
+        scheduler.require_mlp_sync = False
+        scheduler.server_args = SimpleNamespace(enable_dp_attention=False)
+        scheduler._sched_idled = False
+        scheduler.scripted_scheduler_hook = None
+        scheduler.profiler_manager = MagicMock()
+        scheduler.forward_sleep_time = None
+        scheduler.disaggregation_mode = scheduler_module.DisaggregationMode.NULL
+        scheduler.is_generation = True
+        scheduler.future_map = MagicMock()
+        scheduler._confidence_budget_prepare = None
+        scheduler.forward_stream_ctx = nullcontext()
+        scheduler._forward_isolation = lambda *_args, **_kwargs: nullcontext()
+
+        def handle(req):
+            self.assertEqual(threading.get_ident(), owner)
+            scheduler.handled.append(req.rid)
+
+        scheduler.handle_generate_request = handle
+        scheduler._request_bg_prefetch_epoch = lambda: prefetched.set()
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_extend=lambda: True
+            ),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            req_pool_indices=torch.tensor([0]),
+        )
+        try:
+            with patch.object(scheduler_module, "resolve_forward_inputs"), patch.object(
+                scheduler_module, "TokenizedGenerateReqInput", FakeRequest
+            ):
+                with self.assertRaises(ForwardComplete):
+                    scheduler.run_batch(batch)
+        finally:
+            scheduler._forward_launch_executor.shutdown(wait=True)
+        self.assertEqual(scheduler.handled, ["during"])
 
 
 # ---- N2: which groups the ingress loop agrees on --------------------------
@@ -233,7 +292,7 @@ class TestIngressSyncGroupsCoverRealBroadcasts(CustomTestCase):
                 self.assertEqual(bool(sync), bool(broadcasts), (sync, broadcasts))
 
 
-def _dp_rank(rank, world_size, port, local_ctrl, results):
+def _dp_rank(rank, world_size, port, local_ctrl, overlap, results):
     """DP2 x attnTP2: domains {0,1} and {2,3} whose forwards end 0.4 s apart."""
     dist.init_process_group(
         "gloo",
@@ -266,6 +325,7 @@ def _dp_rank(rank, world_size, port, local_ctrl, results):
 
         forward = _slow_forward(0.1 if rank < 2 else 0.5)
         s = _ingress_scheduler(forward, Receiver())
+        s.enable_overlap = overlap
         assert _run_ingress(s) == "done"
         # The next iteration's DP sync on the original group.
         dist.all_reduce(torch.ones(1), group=original)
@@ -302,17 +362,21 @@ def _spawn(test, fn, world_size, *args, deadline_s=90):
 
 class TestIngressAcrossDpDomains(CustomTestCase):
     def test_full_tp_control_broadcast(self):
-        calls = _spawn(self, _dp_rank, 4, False)
-        self.assertEqual(sorted(calls), [0, 1, 2, 3])
-        self.assertEqual(len(set(calls.values())), 1, calls)
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                calls = _spawn(self, _dp_rank, 4, False, overlap)
+                self.assertEqual(sorted(calls), [0, 1, 2, 3])
+                self.assertEqual(len(set(calls.values())), 1, calls)
 
     def test_local_control_broadcast(self):
-        calls = _spawn(self, _dp_rank, 4, True)
-        self.assertEqual(sorted(calls), [0, 1, 2, 3])
-        self.assertEqual(calls[0], calls[1])
-        self.assertEqual(calls[2], calls[3])
-        # Domains exit on their own: the faster one received fewer times.
-        self.assertLess(calls[0], calls[2])
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                calls = _spawn(self, _dp_rank, 4, True, overlap)
+                self.assertEqual(sorted(calls), [0, 1, 2, 3])
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(calls[2], calls[3])
+                # Domains exit on their own: the faster one received fewer times.
+                self.assertLess(calls[0], calls[2])
 
 
 # ---- N3: health checks during forward -------------------------------------
