@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import re
 import threading
 import time
 from concurrent.futures import Future
@@ -46,7 +45,6 @@ from sglang.srt.runtime_context import get_memory, get_model
 from sglang.srt.utils import freeze_gc, get_device_module
 
 logger = logging.getLogger(__name__)
-_READ_PLAN_RC_PATTERN = re.compile(r"(?:^|\s)rc=(-?\d+)(?=\s|$)")
 device_module = get_device_module()
 
 
@@ -507,6 +505,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def _report_dfs_operation_timeout(self, capability: str, error: int) -> None:
         self.storage._report_dfs_operation_timeout(capability, error)
 
+    def _report_dfs_read_results(self, results) -> None:
+        # Admission backpressure (-1608) does not establish a DFS failure.
+        if results is not None and not isinstance(results, int):
+            if DFS_BATCH_GET_TIMEOUT in results:
+                self._report_dfs_operation_timeout("read", DFS_BATCH_GET_TIMEOUT)
+
     def _dfs_read_policy_allows_read(self) -> bool:
         getter = getattr(self.storage, "get_local_dfs_health_policy", None)
         if not callable(getter):
@@ -514,12 +518,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         policy = getter()
         return policy is None or (bool(policy[0]) and bool(policy[1]))
 
-    def _reselect_read_plan_sessions_if_needed(self, layouts) -> None:
-        """Move borrowed ReadPlan sessions off DFS after read policy closes."""
+    def _reselect_load_sessions_if_needed(self, keys: list[str]) -> None:
+        """Move borrowed sessions off DFS after read policy closes."""
         if not self.host_prefetch_enabled or self._dfs_read_policy_allows_read():
             return
 
-        keys = list(dict.fromkeys(key for layout in layouts for key in layout[0]))
         if not keys:
             return
 
@@ -532,7 +535,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 sources = list(sources)
             except Exception as error:
                 raise RuntimeError(
-                    "Mooncake ReadPlan failed to reselect sessions after DFS "
+                    "Mooncake load failed to reselect sessions after DFS "
                     "read policy was disabled"
                 ) from error
 
@@ -545,7 +548,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 or not all_memory
             ):
                 raise RuntimeError(
-                    "Mooncake ReadPlan has no usable memory replica after DFS "
+                    "Mooncake load has no usable memory replica after DFS "
                     "read policy was disabled: "
                     f"results={results}, sources={sources}"
                 )
@@ -560,7 +563,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 bases[key] = lease_base
 
             logger.warning(
-                "Mooncake ReadPlan reselected %d borrowed session key(s) to "
+                "Mooncake load reselected %d borrowed session key(s) to "
                 "memory because DFS reads are disabled",
                 len(keys),
             )
@@ -763,6 +766,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
         if owned_tokens:
             lease_base = time.monotonic() if self.host_prefetch_enabled else 0.0
+            start_raised = False
             try:
                 if new_keys and self.host_prefetch_enabled:
                     results, sources = (
@@ -781,6 +785,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     "Mooncake get session start raised for rid=%s", rid, exc_info=True
                 )
                 results, sources = [], []
+                start_raised = True
             with self.session_lock:
                 failed = len(results) != len(new_keys) or any(
                     result != 0 for result in results
@@ -797,7 +802,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         acquired.append(key)
                 try:
                     if failed:
-                        self._rollback_session_refs_locked(acquired)
+                        # A binding exception can follow a partial native start.
+                        self._rollback_session_refs_locked(
+                            acquired + new_keys if start_raised else acquired
+                        )
                     else:
                         self.prepared_load_sessions[rid] = acquired
                 finally:
@@ -1402,6 +1410,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             session_keys = list(
                 dict.fromkeys(key for keys, _ in batches.values() for key in keys)
             )
+            self._reselect_load_sessions_if_needed(session_keys)
             if not self.host_prefetch_enabled and session_keys:
                 keys_to_start = session_keys
                 acquired = []
@@ -1517,6 +1526,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     or isinstance(result, int)
                     or list(result) != expected
                 ):
+                    self._report_dfs_read_results(result)
                     raise RuntimeError(
                         f"Mooncake range get failed for pool={name}, "
                         f"layer={layer}: transferred={result}, "
@@ -1564,6 +1574,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if layouts:
                 result = self.storage.store.batch_get_into_layouts(layouts)
                 if result is None or list(map(list, result)) != expected:
+                    if result is not None:
+                        self._report_dfs_read_results(
+                            code for codes in result for code in codes
+                        )
                     raise RuntimeError(
                         f"Mooncake layout get failed for layer={layer}: "
                         f"transferred={result}, expected={expected}"
@@ -1660,6 +1674,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if layouts:
             result = self.storage.store.batch_get_into_layouts(layouts)
             if result is None or list(map(list, result)) != expected:
+                if result is not None:
+                    self._report_dfs_read_results(
+                        code for codes in result for code in codes
+                    )
                 raise RuntimeError(
                     "Mooncake page-wise layout get failed: "
                     f"transferred={result}, expected={expected}"
@@ -1720,6 +1738,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         expected = [sum(item) for item in all_sizes]
         if result is None or isinstance(result, int) or list(result) != expected:
+            self._report_dfs_read_results(result)
             pool_counts = {str(name): len(keys) for name, (keys, _) in batches.items()}
             raise RuntimeError(
                 "Mooncake aggregated range get failed for "

@@ -9,10 +9,16 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
+from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+    AVAILABLE,
+    UNAVAILABLE,
+    MooncakeDfsHealthManager,
+)
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     LayerWiseLoadCounter,
     MooncakeDirectLinker,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -20,6 +26,127 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestMooncakeDirectLinkerSessions(CustomTestCase):
+    def test_read_timeout_health_policy_for_every_read_mode(self):
+        for layout in (False, True):
+            for page_wise in (False, True):
+                for error in (-1607, -1608, -1601):
+                    with self.subTest(layout=layout, page_wise=page_wise, error=error):
+                        linker, transfers, native = self._layout_linker()
+                        linker.read_layout_enabled = layout
+                        linker.enable_page_wise_load = page_wise
+                        store = linker.storage.store
+                        store.all_get_sessions_memory.return_value = False
+                        store.batch_get_into_layouts.return_value = [[error, error]]
+                        store.batch_get_into_multi_buffer_ranges.side_effect = None
+                        store.batch_get_into_multi_buffer_ranges.return_value = [
+                            error,
+                            error,
+                        ]
+                        if not layout:
+                            linker.pools[PoolName.KV].get_prepared_layer_range_meta = (
+                                Mock(return_value=([[1], [2]], [[4], [4]], [[0], [0]]))
+                            )
+                        health_native = types.SimpleNamespace(
+                            probe_dfs_read=lambda: 0,
+                            probe_dfs_write=lambda: 0,
+                            set_dfs_access_policy=lambda read, write: 0,
+                        )
+                        manager = MooncakeDfsHealthManager(
+                            health_native, {"success_threshold": 1}
+                        )
+                        self.addCleanup(manager.close)
+                        manager.probe_once()
+                        linker.storage._report_dfs_operation_timeout = (
+                            manager.report_operation_timeout
+                        )
+                        with patch.dict(
+                            "sys.modules", {"mooncake.store": native}
+                        ), self.assertLogs(level="ERROR"):
+                            self.assertFalse(linker.load_layer_wise(0, transfers))
+                        self.assertEqual(
+                            manager.snapshot().read_state,
+                            UNAVAILABLE if error == -1607 else AVAILABLE,
+                        )
+                        store.batch_get_session_end.assert_called_once()
+
+    def test_borrowed_session_reselects_after_dfs_policy_closes(self):
+        for policy in ((False, True), (True, False)):
+            for source in ("memory", "dfs"):
+                with self.subTest(policy=policy, source=source):
+                    sources = {"a": "dfs", "b": "dfs"}
+                    linker = self._session_linker(prefetch=True, memory=sources)
+                    self.assertTrue(linker.prepare_load("rid", self._transfers()[0]))
+                    sources.update(a=source, b=source)
+                    linker.storage.get_local_dfs_health_policy = lambda: policy
+                    store = linker.storage.store
+                    if source == "memory":
+                        self.assertTrue(
+                            linker.load_layer_wise(
+                                0, self._transfers(), request_ids=["rid"]
+                            )
+                        )
+                        self.assertEqual(
+                            store.batch_get_session_start_with_sources.call_count, 2
+                        )
+                    else:
+                        with self.assertLogs(level="ERROR"):
+                            self.assertFalse(
+                                linker.load_layer_wise(
+                                    0, self._transfers(), request_ids=["rid"]
+                                )
+                            )
+                        store.batch_get_into_multi_buffer_ranges.assert_not_called()
+                    self.assertFalse(linker.active)
+                    self.assertFalse(linker.session_refcounts)
+
+    def test_store_scalar_and_multi_buffer_io_report_only_dfs_timeouts(self):
+        for multi_buffer in (False, True):
+            for write, error, expected_policy in (
+                (False, -1607, (False, True)),
+                (False, -1608, (True, True)),
+                (True, -1606, (False, False)),
+            ):
+                with self.subTest(multi_buffer=multi_buffer, write=write, error=error):
+                    native = Mock()
+                    native.probe_dfs_read.return_value = 0
+                    native.probe_dfs_write.return_value = 0
+                    native.set_dfs_access_policy.return_value = 0
+                    method = ("batch_put_from" if write else "batch_get_into") + (
+                        "_multi_buffers" if multi_buffer else ""
+                    )
+                    getattr(native, method).return_value = [error]
+                    manager = MooncakeDfsHealthManager(native, {"success_threshold": 1})
+                    self.addCleanup(manager.close)
+                    manager.probe_once()
+                    storage = MooncakeStore.__new__(MooncakeStore)
+                    storage.store = native
+                    storage._dfs_health_manager = manager
+                    storage._use_group_semantics = False
+                    io = (
+                        storage._put_batch_zero_copy_impl
+                        if write
+                        else storage._get_batch_zero_copy_impl
+                    )
+                    pointers = [[1, 2]] if multi_buffer else [1]
+                    sizes = [[4, 4]] if multi_buffer else [4]
+                    self.assertEqual(io(["key"], pointers, sizes), [error])
+                    self.assertEqual(manager.local_policy(), expected_policy)
+
+    def test_prepared_start_exception_releases_partial_native_sessions(self):
+        linker = self._session_linker(prefetch=True)
+        store = linker.storage.store
+
+        def partial_start(keys):
+            linker.active.add(keys[0])
+            raise RuntimeError("binding failed after native start")
+
+        store.batch_get_session_start_with_sources.side_effect = partial_start
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(linker.prepare_load("rid", self._transfers()[0]))
+        self.assertFalse(linker.active)
+        self.assertFalse(linker.session_refcounts)
+        self.assertFalse(linker.session_starting)
+
     def _layout_linker(self, *, packed=True, bad_result=False):
         linker = self._session_linker(prefetch=False)
         linker.read_layout_enabled = True

@@ -657,7 +657,7 @@ updates remain asynchronous, so the local state transition does not confirm a
 native disable until the worker's call succeeds.
 
 When DFS becomes unavailable, young prefetched sessions must revalidate and
-borrowed ReadPlan sessions must reselect memory replicas before reading. A DFS
+borrowed load sessions must reselect memory replicas before reading. A DFS
 source remaining after reselection fails the load. Decode offload also applies
 TP/CP/PP consensus, checks health-capability agreement before policy polling, and
 retains bounded retries and rate-limited warnings for failed policy submissions.
