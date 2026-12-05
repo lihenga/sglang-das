@@ -59,9 +59,10 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                         linker.storage._report_dfs_operation_timeout = (
                             manager.report_operation_timeout
                         )
-                        with patch.dict(
-                            "sys.modules", {"mooncake.store": native}
-                        ), self.assertLogs(level="ERROR"):
+                        with (
+                            patch.dict("sys.modules", {"mooncake.store": native}),
+                            self.assertLogs(level="ERROR"),
+                        ):
                             self.assertFalse(linker.load_layer_wise(0, transfers))
                         self.assertEqual(
                             manager.snapshot().read_state,
@@ -239,14 +240,100 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
 
     def test_read_layout_failure_releases_sessions_without_exposing_layer(self):
         linker, transfers, native = self._layout_linker(bad_result=True)
-        with patch.dict("sys.modules", {"mooncake.store": native}), self.assertLogs(
-            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
-            level="ERROR",
+        with (
+            patch.dict("sys.modules", {"mooncake.store": native}),
+            self.assertLogs(
+                "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                level="ERROR",
+            ),
         ):
             self.assertFalse(linker.load_layer_wise(0, transfers))
         linker.storage.store.batch_get_session_end.assert_called_once()
         linker.layer_done_counter.fail.assert_called_once()
         linker.layer_done_counter.complete.assert_not_called()
+
+    def test_prepared_layout_copies_indices_once_and_publishes_each_layer(self):
+        for packed in (False, True):
+            linker, transfers, native = self._layout_linker(packed=packed)
+            linker.prepared_read_layout_enabled = True
+            reader = Mock()
+            reader.read.return_value = []
+            store = linker.storage.store
+            store.prepare_read_layouts = Mock(return_value=reader)
+
+            def read_checked(components):
+                layer = reader.read.call_count - 1
+                self.assertEqual(
+                    linker.layer_done_counter.complete.call_args_list,
+                    [call(0, i) for i in range(layer)],
+                )
+                self.assertEqual(
+                    [c.source_offset for c in components[0]],
+                    [layer * 2, 4 + layer * 2] if packed else [layer * 2] * 2,
+                )
+                return []
+
+            reader.read.side_effect = read_checked
+            with patch.dict("sys.modules", {"mooncake.store": native}):
+                self.assertTrue(linker.load_layer_wise(0, transfers))
+            store.prepare_read_layouts.assert_called_once()
+            layout = store.prepare_read_layouts.call_args.args[0][0]
+            self.assertEqual(layout.rows, [3, 1])
+            self.assertEqual(layout.components, [])
+            self.assertEqual(
+                layout.keys, ["a", "b"] if packed else ["a:0", "a:1", "b:0", "b:1"]
+            )
+            self.assertEqual(reader.read.call_count, 2)
+            store.batch_get_into_layouts.assert_not_called()
+            store.batch_get_session_end.assert_called_once()
+            self.assertEqual(
+                linker.layer_done_counter.complete.call_args_list,
+                [call(0, 0), call(0, 1)],
+            )
+
+    def test_prepared_layout_error_preserves_health_and_cleanup(self):
+        for error in (-1607, -1608, 0, None):
+            linker, transfers, native = self._layout_linker()
+            linker.prepared_read_layout_enabled = True
+            reader = Mock()
+            reader.read.return_value = [error] if error is not None else None
+            linker.storage.store.prepare_read_layouts = Mock(return_value=reader)
+            linker._report_dfs_read_results = Mock()
+            with (
+                patch.dict("sys.modules", {"mooncake.store": native}),
+                self.assertLogs(level="ERROR"),
+            ):
+                self.assertFalse(linker.load_layer_wise(0, transfers))
+            if error is not None:
+                linker._report_dfs_read_results.assert_called_once_with([error])
+            else:
+                linker._report_dfs_read_results.assert_not_called()
+            linker.layer_done_counter.complete.assert_not_called()
+            linker.layer_done_counter.fail.assert_called_once()
+            linker.storage.store.batch_get_session_end.assert_called_once()
+
+    def test_prepared_layout_skips_unmapped_layers_and_releases_on_exception(self):
+        for fail in (False, True):
+            linker, transfers, native = self._layout_linker()
+            linker.prepared_read_layout_enabled = True
+            linker.pools[PoolName.KV].layer_mapping = {1: 1}
+            reader = Mock()
+            reader.read.side_effect = (
+                [[], RuntimeError("backend failure")] if fail else None
+            )
+            reader.read.return_value = []
+            linker.storage.store.prepare_read_layouts = Mock(return_value=reader)
+            with patch.dict("sys.modules", {"mooncake.store": native}):
+                if fail:
+                    with self.assertLogs(level="ERROR"):
+                        self.assertFalse(linker.load_layer_wise(0, transfers))
+                else:
+                    self.assertTrue(linker.load_layer_wise(0, transfers))
+            self.assertEqual(reader.read.call_args_list[0], call([[]]))
+            self.assertEqual(
+                linker.layer_done_counter.complete.call_count, 1 if fail else 2
+            )
+            linker.storage.store.batch_get_session_end.assert_called_once()
 
     def test_read_layout_skips_unmapped_layers(self):
         linker, transfers, native = self._layout_linker()
@@ -737,9 +824,10 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                 store.all_get_sessions_memory.side_effect = RuntimeError(
                     "source unavailable"
                 )
-                with patch.dict(
-                    "sys.modules", {"mooncake.store": native}
-                ), self.assertLogs(level="WARNING"):
+                with (
+                    patch.dict("sys.modules", {"mooncake.store": native}),
+                    self.assertLogs(level="WARNING"),
+                ):
                     self.assertTrue(linker.load_layer_wise(0, transfers))
                 store.all_get_sessions_memory.assert_called_once()
                 store.batch_get_session_start.assert_called_once()
