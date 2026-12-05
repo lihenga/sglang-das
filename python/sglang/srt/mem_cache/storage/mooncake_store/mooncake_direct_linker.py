@@ -1455,13 +1455,19 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         f"Mooncake get session start failed: keys={len(session_keys)}, "
                         f"failed={len(failed)}, results={result}"
                     )
-            # This inspects selected session replicas locally, without restarting
-            # sessions or invalidating their prefetched data. Older wheels are unknown.
-            all_memory = getattr(self.storage.store, "all_get_sessions_memory", None)
+            # Complete DFS prefetch buffers can use the existing per-layer reads.
+            # Older wheels retain the MEMORY-only source check.
+            layerwise_ready = getattr(
+                self.storage.store, "all_get_sessions_layerwise_ready", None
+            )
+            if not callable(layerwise_ready):
+                layerwise_ready = getattr(
+                    self.storage.store, "all_get_sessions_memory", None
+                )
             page_wise = self.enable_page_wise_load
-            if page_wise and callable(all_memory):
+            if page_wise and callable(layerwise_ready):
                 try:
-                    page_wise = not all_memory(session_keys)
+                    page_wise = not layerwise_ready(session_keys)
                 except Exception:
                     logger.warning(
                         "Mooncake session source inspection failed; treating sources as unknown",

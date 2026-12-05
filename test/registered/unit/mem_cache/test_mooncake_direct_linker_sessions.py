@@ -637,6 +637,92 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                     store.all_get_sessions_memory.assert_not_called()
                 self.assertEqual(bytes(linker.buffer)[8:24], b"efghmnopABCDIJKL")
 
+    def test_layerwise_readiness_routes_memory_prefetch_and_mixed_batches(self):
+        for memory, prefetched, calls in (
+            (True, (), 2),
+            (False, ("a", "b"), 2),
+            ({"a": "memory", "b": "dfs"}, ("b",), 2),
+            (False, ("a",), 1),
+            (False, (), 1),
+        ):
+            with self.subTest(memory=memory, prefetched=prefetched):
+                linker = self._session_linker(memory=memory, page_wise=True)
+                store = linker.storage.store
+                for key in prefetched:
+                    linker.prefetched[key] = linker.objects[key]
+                    linker.objects[key] = b"x" * 16
+                memory_check = store.all_get_sessions_memory.side_effect
+                store.all_get_sessions_layerwise_ready = Mock(
+                    side_effect=lambda keys: all(
+                        memory_check([key]) or key in linker.prefetched for key in keys
+                    )
+                )
+                read = store.batch_get_into_multi_buffer_ranges.side_effect
+                completion = []
+
+                def checked_read(*args):
+                    completion.append(
+                        [f.done() for f in linker.layer_done_counter.futures[0]]
+                    )
+                    return read(*args)
+
+                store.batch_get_into_multi_buffer_ranges.side_effect = checked_read
+                self.assertTrue(linker.load_layer_wise(0, self._transfers()))
+                store.all_get_sessions_layerwise_ready.assert_called_once_with(
+                    ["a", "b"]
+                )
+                store.all_get_sessions_memory.assert_not_called()
+                self.assertEqual(len(completion), calls)
+                self.assertEqual(
+                    completion,
+                    [[False, False], [True, False]] if calls == 2 else [[False, False]],
+                )
+                self.assertEqual(bytes(linker.buffer)[8:24], b"efghmnopABCDIJKL")
+                self.assertFalse(linker.active)
+                self.assertFalse(linker.prefetched)
+                store.batch_get_session_end.assert_called_once_with(["a", "b"])
+
+    def test_layerwise_readiness_applies_to_read_layout(self):
+        for packed in (False, True):
+            for ready in (False, True):
+                with self.subTest(packed=packed, ready=ready):
+                    linker, transfers, native = self._layout_linker(packed=packed)
+                    linker.enable_page_wise_load = True
+                    store = linker.storage.store
+                    store.all_get_sessions_layerwise_ready = Mock(return_value=ready)
+                    helpers = (
+                        "_load_page_wise_with_read_layout",
+                        "_load_with_read_layout",
+                    )
+                    for helper in helpers:
+                        setattr(linker, helper, Mock())
+                    self.assertTrue(linker.load_layer_wise(0, transfers))
+                    getattr(linker, helpers[int(ready)]).assert_called_once()
+                    getattr(linker, helpers[int(not ready)]).assert_not_called()
+                    store.all_get_sessions_memory.assert_not_called()
+
+    def test_layerwise_readiness_failure_is_conservative(self):
+        linker = self._session_linker(memory=True, page_wise=True)
+        store = linker.storage.store
+        store.all_get_sessions_layerwise_ready = Mock(
+            side_effect=RuntimeError("readiness unavailable")
+        )
+        with self.assertLogs(level="WARNING"):
+            self.assertTrue(linker.load_layer_wise(0, self._transfers()))
+        store.all_get_sessions_memory.assert_not_called()
+        store.batch_get_into_multi_buffer_ranges.assert_called_once()
+        store.batch_get_session_end.assert_called_once()
+
+    def test_explicit_layerwise_mode_skips_readiness_inspection(self):
+        linker = self._session_linker(page_wise=False)
+        store = linker.storage.store
+        store.all_get_sessions_layerwise_ready = Mock(
+            side_effect=AssertionError("explicit layerwise mode needs no inspection")
+        )
+        self.assertTrue(linker.load_layer_wise(0, self._transfers()))
+        store.all_get_sessions_layerwise_ready.assert_not_called()
+        self.assertEqual(store.batch_get_into_multi_buffer_ranges.call_count, 2)
+
     def test_source_check_exception_continues_pagewise_reading(self):
         for read_layout in (False, True):
             with self.subTest(read_layout=read_layout):

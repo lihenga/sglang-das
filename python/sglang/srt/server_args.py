@@ -2956,8 +2956,9 @@ class ServerArgs:
     mooncake_enable_page_wise_load: A[
         bool,
         "Enable page-wise loading for Mooncake direct-linker when active "
-        "sessions include non-MEMORY or unknown sources. All-MEMORY sessions "
-        "remain layer-wise. When disabled, all loads remain layer-wise.",
+        "sessions require storage reads or have unknown sources. MEMORY and "
+        "complete DFS-prefetched sessions remain layer-wise when supported. "
+        "When disabled, all loads remain layer-wise.",
         NS("memory"),
     ] = False
     mooncake_enable_waiting_queue_dfs_prefetch: A[
