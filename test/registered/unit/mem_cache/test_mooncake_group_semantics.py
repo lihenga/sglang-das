@@ -20,6 +20,13 @@ class ReplicateConfigWithGroupIds:
         self.group_ids = None
 
 
+class ReplicateConfigWithReplicaPolicy(ReplicateConfigWithGroupIds):
+    def __init__(self):
+        super().__init__()
+        self.replica_num = 1
+        self.dfs_replica_num = 0
+
+
 class ReplicateConfigWithoutGroupIds:
     __slots__ = ()
 
@@ -199,6 +206,8 @@ class FakeMultiBufferPool:
 def _make_config(
     *,
     enable_group_semantics=True,
+    memory_replica_num=None,
+    dfs_replica_num=None,
     extra_backend_tag=None,
     model_name=None,
     is_mla_model=False,
@@ -215,6 +224,11 @@ def _make_config(
     }
     if extra_backend_tag is not None:
         extra_config["extra_backend_tag"] = extra_backend_tag
+
+    if memory_replica_num is not None:
+        extra_config["memory_replica_num"] = memory_replica_num
+    if dfs_replica_num is not None:
+        extra_config["dfs_replica_num"] = dfs_replica_num
 
     return HiCacheStorageConfig(
         tp_rank=tp_rank,
@@ -236,6 +250,8 @@ def _make_config(
 def _make_store(
     *,
     enable_group_semantics=True,
+    memory_replica_num=None,
+    dfs_replica_num=None,
     replicate_config_cls=ReplicateConfigWithGroupIds,
     extra_backend_tag=None,
     model_name=None,
@@ -248,6 +264,8 @@ def _make_store(
     fake_store_cls = _fake_store_class()
     cfg = _make_config(
         enable_group_semantics=enable_group_semantics,
+        memory_replica_num=memory_replica_num,
+        dfs_replica_num=dfs_replica_num,
         extra_backend_tag=extra_backend_tag,
         model_name=model_name,
         is_mla_model=is_mla_model,
@@ -274,6 +292,133 @@ def _make_store(
 
 
 class TestMooncakeGroupSemantics(CustomTestCase):
+    def test_dfs_only_constructor_warmup_respects_native_policy(self):
+        """Native fail-closed setup must not strip the only warmup replica."""
+        base = _fake_store_class()
+
+        class NativeStore(base):
+            def __init__(self):
+                super().__init__()
+                self.allow_write = True
+                self.allow_read = True
+                self.warmup_policy = None
+
+            def probe_dfs_read(self):
+                return 0
+
+            def probe_dfs_write(self):
+                return 0
+
+            def set_dfs_access_policy(self, read, write):
+                self.allow_read, self.allow_write = read, write
+                return 0
+
+            def put(self, key, value, config):
+                dfs_replicas = config.dfs_replica_num if self.allow_write else 0
+                if config.replica_num + dfs_replicas == 0:
+                    return -600
+                self.warmup_policy = (config.replica_num, dfs_replicas)
+                return super().put(key, value, config)
+
+            def get(self, key):
+                if not self.allow_read:
+                    return None
+                return super().get(key)
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend"
+                },
+            ),
+            patch(f"{__name__}._fake_store_class", return_value=NativeStore),
+            patch(
+                "sglang.srt.mem_cache.storage.mooncake_store.dfs_health."
+                "MooncakeDfsHealthManager.start"
+            ),
+        ):
+            store, native = _make_store(
+                replicate_config_cls=ReplicateConfigWithReplicaPolicy,
+                memory_replica_num=0,
+                dfs_replica_num=1,
+            )
+        self.addCleanup(store.close)
+        self.assertEqual(native.warmup_policy, (0, 1))
+        self.assertFalse(native.allow_read)
+        self.assertFalse(native.allow_write)
+
+    def test_dfs_replica_policy_without_group_semantics(self):
+        for multi_buffer in (False, True):
+            with self.subTest(multi_buffer=multi_buffer):
+                store, native = _make_store(
+                    enable_group_semantics=False,
+                    replicate_config_cls=ReplicateConfigWithReplicaPolicy,
+                    memory_replica_num=0,
+                    dfs_replica_num=1,
+                )
+                ptrs = [[1, 2]] if multi_buffer else [1]
+                sizes = [[8, 8]] if multi_buffer else [8]
+                self.assertEqual(
+                    store._put_batch_zero_copy_impl(["page"], ptrs, sizes), [0]
+                )
+                config = native.batch_put_calls[-1]["args"][0]
+                self.assertEqual((config.replica_num, config.dfs_replica_num), (0, 1))
+                self.assertIsNone(config.group_ids)
+
+    def test_invalid_replica_policy_fails_before_setup(self):
+        for memory, dfs in ((-1, 1), (True, 1), (0, "1"), (0, 0)):
+            with self.subTest(memory=memory, dfs=dfs):
+                with self.assertRaises(ValueError):
+                    _make_store(
+                        replicate_config_cls=ReplicateConfigWithReplicaPolicy,
+                        memory_replica_num=memory,
+                        dfs_replica_num=dfs,
+                    )
+        with self.assertRaisesRegex(ValueError, "require Mooncake ReplicateConfig"):
+            _make_store(
+                replicate_config_cls=None, memory_replica_num=0, dfs_replica_num=1
+            )
+
+    def test_warmup_waits_for_dfs_publication_and_checks_data(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        store, native = _make_store(
+            replicate_config_cls=ReplicateConfigWithReplicaPolicy,
+            memory_replica_num=0,
+            dfs_replica_num=1,
+        )
+        module = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"
+        with patch.object(native, "is_exist", side_effect=[0, 1]), patch(
+            f"{module}.time.sleep"
+        ) as sleep:
+            store.warmup()
+        sleep.assert_called_once_with(1.0)
+        with patch.object(native, "get", return_value=b"corrupted"):
+            with self.assertRaisesRegex(RuntimeError, "incorrect data"):
+                MooncakeStore.warmup(store)
+
+    def test_replica_policy_survives_group_attribution(self):
+        """Adding group IDs must not discard the configured DFS write policy."""
+        store, fake_store = _make_store(
+            replicate_config_cls=ReplicateConfigWithReplicaPolicy,
+            memory_replica_num=0,
+            dfs_replica_num=1,
+        )
+        store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+
+        self.assertEqual(store.batch_set_v1(["page0"], torch.tensor([0])), [True])
+
+        config = fake_store.batch_put_calls[0]["args"][0]
+        self.assertEqual(config.replica_num, 0)
+        self.assertEqual(config.dfs_replica_num, 1)
+        self.assertEqual(
+            config.group_ids,
+            ["sglang-hicache:page0", "sglang-hicache:page0"],
+        )
+
     def test_group_id_detection_uses_class_attribute_without_instantiating(self):
         fake_store_cls = _fake_store_class()
         with patch.dict(
@@ -343,6 +488,8 @@ class TestMooncakeGroupSemantics(CustomTestCase):
     def test_old_mooncake_falls_back_to_three_arg_batch_put(self):
         store, fake_store = _make_store(
             enable_group_semantics=True,
+            memory_replica_num=None,
+            dfs_replica_num=None,
             replicate_config_cls=ReplicateConfigWithoutGroupIds,
         )
         store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
@@ -455,9 +602,7 @@ class TestMooncakeGroupSemantics(CustomTestCase):
     def test_v2_aggregates_all_pool_writes_into_one_put(self):
         store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
         store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
-        store.register_mem_host_pool_v2(
-            FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4
-        )
+        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
         fake_store.existing_keys.add("tag_page0__indexer")
 
         result = store.batch_set_v2(

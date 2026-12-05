@@ -3890,6 +3890,14 @@ class ServerArgs:
         NS("observability"),
     ] = None
 
+    unified_cache_external_linker_config: A[
+        Optional[str],
+        "Extra configuration for --enable-unified-cache-external-linker as a "
+        "JSON object string, or '@' followed by a JSON/YAML/TOML config file. "
+        "For Mooncake, memory_replica_num and dfs_replica_num control write placement.",
+        NS("memory"),
+    ] = None
+
     def __post_init__(self):
         """Construction leaves the record at what the caller asked for.
 
@@ -8324,6 +8332,14 @@ class ServerArgs:
         1) Layout <-> I/O compatibility for direct conflicts.
         2) Storage <-> layout compatibility (may rewrite layout).
         """
+        if (
+            self.unified_cache_external_linker_config is not None
+            and not self.enable_unified_cache_external_linker
+        ):
+            raise ValueError(
+                "--unified-cache-external-linker-config requires "
+                "--enable-unified-cache-external-linker."
+            )
         if self.enable_unified_cache_external_linker:
             if self.enable_hierarchical_cache:
                 raise ValueError(

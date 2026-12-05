@@ -299,6 +299,49 @@ You can enable it in any of the three supported configuration methods:
 
 > **Note:** `enable_ssd_offload` requires a Mooncake version that supports the `enable_ssd_offload` parameter in `MooncakeDistributedStore.setup()`. If the installed version does not support it, SGLang will automatically fall back to the old behavior and print a warning.
 
+**DFS-only (L4) direct linking:**
+
+Add these options to your existing model launch command:
+
+```bash
+--enable-unified-cache-external-linker \
+--unified-cache-external-linker-backend mooncake \
+--unified-cache-external-linker-config '{"memory_replica_num":0,"dfs_replica_num":1}'
+```
+
+Direct linkers read `--unified-cache-external-linker-config` (a JSON object or
+`@path` to a JSON/YAML/TOML file). If omitted, direct linkers keep reading
+`--hicache-storage-backend-extra-config` for compatibility with existing
+deployments. When both are supplied, the dedicated linker option takes priority.
+Hierarchical caching continues to use `--hicache-storage-backend-extra-config`.
+
+Both the Mooncake client and master must support DFS replicas. Keep the master
+and shared DFS available, and configure every SGLang process:
+
+```bash
+export MOONCAKE_MASTER=<master-host>:50051
+export MOONCAKE_STANDALONE_STORAGE=false
+export MOONCAKE_GLOBAL_SEGMENT_SIZE=0
+export MOONCAKE_ENABLE_SSD_OFFLOAD=true
+export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend
+export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/absolute/client-state
+export MOONCAKE_DFS_ROOT_DIR=/absolute/shared/dfs-root
+```
+
+Each rank embeds its client; a separate memory store service is unnecessary.
+Zero memory replicas does not remove the need for transfer and DFS I/O buffers.
+Match the master's filesystem adapter, allocator, alignment and capacity. If a
+linker JSON with master/client addresses or `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH`
+selects connection settings, explicitly set `global_segment_size: 0`,
+`enable_ssd_offload: true` and `standalone_storage: false` in that configuration.
+
+With DFS health APIs, startup waits for successful local read/write probes and
+uses the same DFS-only replica policy for its isolated warmup. It then restores
+disabled DFS access before background health workers and rank consensus start.
+An unhealthy DFS fails startup. Without explicit replica counts, writes keep the
+native defaults. This adaptation does not change buffer allocation or H2D
+initialization.
+
 **Mooncake Group Semantics (`enable_group_semantics`):**
 
 When `enable_group_semantics` is set to `true`, SGLang passes Mooncake `group_ids` for physical objects derived from the same logical HiCache page. This allows Mooncake to apply group-aware metadata routing, lease refresh, and eviction behavior to related KV objects such as MHA K/V pairs, split-head shards, MLA objects, and supported sidecar objects.

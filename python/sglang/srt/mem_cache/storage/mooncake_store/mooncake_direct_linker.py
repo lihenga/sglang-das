@@ -227,8 +227,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         self.tp_rank = tp_rank
+        memory_config = get_memory()
+        raw_config = memory_config.unified_cache_external_linker_config
+        if raw_config is None:
+            raw_config = memory_config.hicache_storage_backend_extra_config
         extra_config, *_ = HybridCacheController.parse_storage_backend_extra_config(
-            get_memory().hicache_storage_backend_extra_config
+            raw_config
         )
         storage_config = HiCacheStorageConfig(
             tp_rank=tp_rank,

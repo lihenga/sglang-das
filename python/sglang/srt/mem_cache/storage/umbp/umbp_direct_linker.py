@@ -257,9 +257,11 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             raise ValueError(
                 f"UMBP pool mappings contain out-of-range logical layers: {invalid_layers}."
             )
-        extra_config = _parse_storage_extra_config(
-            get_memory().hicache_storage_backend_extra_config
-        )
+        memory_config = get_memory()
+        raw_config = memory_config.unified_cache_external_linker_config
+        if raw_config is None:
+            raw_config = memory_config.hicache_storage_backend_extra_config
+        extra_config = _parse_storage_extra_config(raw_config)
         extra_config = dict(extra_config)
         standalone_requested = bool(
             extra_config.get("standalone_address")
