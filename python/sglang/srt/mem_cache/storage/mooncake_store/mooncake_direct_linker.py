@@ -287,6 +287,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             storage_suffix,
         )
         self.read_layout_enabled = supports_feature(self.storage.store, "read_layout")
+        self.prepared_read_layout_enabled = (
+            self.read_layout_enabled
+            and supports_feature(self.storage.store, "prepared_read_layout")
+        )
         # Skip the admission-time lease refresh of a prefetched request whose
         # oldest session key was leased less than this many seconds ago. The
         # master never evicts a leased object, so the refresh only buys lease
@@ -1547,6 +1551,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def _load_with_read_layout(self, counter_index: int, batches, maybe_fail) -> None:
         from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
 
+        if getattr(self, "prepared_read_layout_enabled", False):
+            self._load_with_prepared_read_layout(counter_index, batches, maybe_fail)
+            return
+
         for layer in range(self.num_layers):
             layouts = []
             expected = []
@@ -1592,6 +1600,55 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         f"Mooncake layout get failed for layer={layer}: "
                         f"transferred={result}, expected={expected}"
                     )
+            self.layer_done_counter.complete(counter_index, layer)
+
+    def _load_with_prepared_read_layout(
+        self, counter_index: int, batches, maybe_fail
+    ) -> None:
+        from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
+
+        pools = [(name, self.pools[name]) for name in batches]
+        # Copy keys/rows into native storage once. Only the small component
+        # vectors cross the binding for subsequent layers.
+        layouts = [
+            ReadLayout(
+                keys=keys,
+                rows=locations,
+                key_mapping=(
+                    ReadKeyMapping.PER_ROW
+                    if pool.packed
+                    else ReadKeyMapping.PER_ROW_COMPONENT
+                ),
+                components=[],
+            )
+            for (_, pool), (keys, locations) in zip(pools, batches.values())
+        ]
+        reader = self.storage.store.prepare_read_layouts(layouts)
+        for layer in range(self.num_layers):
+            components = []
+            for name, pool in pools:
+                items = pool.get_layer_range_components(layer) or ()
+                if items:
+                    maybe_fail(name, f"layer={layer}")
+                components.append(
+                    [
+                        ReadComponent(
+                            destination_base=base,
+                            destination_stride=stride,
+                            byte_count=size,
+                            source_offset=offset,
+                        )
+                        for base, stride, size, offset in items
+                    ]
+                )
+            failures = reader.read(components)
+            if failures is None or failures:
+                if failures is not None:
+                    self._report_dfs_read_results(failures)
+                raise RuntimeError(
+                    f"Mooncake prepared layout get failed for layer={layer}: "
+                    f"results={failures}"
+                )
             self.layer_done_counter.complete(counter_index, layer)
 
     def _finish_prefetch_metrics(self, rids: list[str], success: bool) -> None:

@@ -20,6 +20,7 @@ _FEATURE_METHODS = {
         "disable_dfs_prefetch",
     ),
     "read_layout": ("batch_get_into_layouts",),
+    "prepared_read_layout": ("prepare_read_layouts",),
     "service_metrics": ("set_service_endpoint",),
 }
 _PREFETCH_METHODS = (
